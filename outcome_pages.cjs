@@ -53,34 +53,34 @@ async function check(page, repo, surface) {
 async function probe(browser, repo, {url, surface, tag}) {
     const page = await browser.newPage({viewport:{width:1100,height:760}, serviceWorkers:"block"});
     const origin = new URL(url).origin;
-    const assets = [];
+    const assets = [], loadedFiles = new Set();
     let errors = false, loaded = false;
     try {
         page.setDefaultTimeout(18000);
         page.on("pageerror", () => { errors = true; });
         await page.routeWebSocket("**/*", socket => socket.close());
-        await page.route("**/*", async route => {
+        await page.route("**/*", route => {
             const request = route.request();
-            const uri = new URL(request.url());
-            if (request.method() !== "GET" || uri.origin !== origin) return route.abort().catch(() => {});
-            if (!/\.(wasm|pck|m?js)$/.test(uri.pathname)) return route.continue().catch(() => {});
-            try {
-                const asset = await route.fetch({maxRedirects:0, timeout:25000});
-                if (!asset.ok()) return route.abort().catch(() => {});
-                const bytes = await asset.body();
-                assets.push(createHash("sha256").update(bytes).digest("hex"));
-                await route.fulfill({response:asset, body:bytes});
-            } catch {
-                errors = true;
-                await route.abort().catch(() => {});
-            }
+            return (request.method() === "GET" && new URL(request.url()).origin === origin
+                ? route.continue() : route.abort()).catch(() => {});
+        });
+        page.on("response", response => {
+            const uri = new URL(response.url());
+            if (!response.ok() || uri.origin !== origin || !/\.(wasm|pck|m?js)$/.test(uri.pathname)) return;
+            loadedFiles.add(uri.pathname.split("/").pop());
+            if (surface === "arcade" && uri.pathname.endsWith(".wasm")) return;
+            assets.push(response.body().then(bytes => createHash("sha256").update(bytes).digest("hex"))
+                .catch(() => null));
         });
         const response = await page.goto(url, {waitUntil:"domcontentloaded"});
         if (!response.ok() || page.url() !== url) return null;
         loaded = true;
         const passed = await check(page, repo, surface);
         if (errors || !passed) return "fail";
-        const hashes = assets.sort();
+        const hashes = (await Promise.all(assets)).sort();
+        if (hashes.includes(null)) return null;
+        if (surface === "arcade" && !["index.js", "index.pck", "index.wasm"].every(name => loadedFiles.has(name)))
+            return null;
         if (!hashes.length && !["downloads","benchmarks"].includes(surface)) return null;
         return createHash("sha256").update(tag || hashes.join("") || await response.body()).digest("hex");
     } catch {
@@ -91,13 +91,18 @@ async function probe(browser, repo, {url, surface, tag}) {
 }
 
 (async () => {
-    const browser = await chromium.launch({args:["--enable-unsafe-swiftshader"]});
     const result = {};
-    try {
-        for (const [key, target] of Object.entries(JSON.parse(readFileSync(0, "utf8"))))
+    const targets = JSON.parse(readFileSync(0, "utf8"));
+    for (const [key, target] of Object.entries(targets)) {
+        let browser;
+        try {
+            browser = await chromium.launch({args:["--enable-unsafe-swiftshader"]});
             result[key] = await probe(browser, key, target);
-    } finally {
-        await browser.close();
+        } catch {
+            result[key] = null;
+        } finally {
+            if (browser) await browser.close().catch(() => {});
+        }
     }
     console.log(JSON.stringify(result));
 })();
