@@ -3,6 +3,7 @@ import datetime
 import json
 import math
 import re
+import actions_projects
 from outcome_delivery import GitHub, Gap
 
 DAY = 86400
@@ -43,10 +44,15 @@ def collect(state, folder, until):
         for start in range(state["anchor"], until // DAY * DAY, DAY):
             date = datetime.datetime.fromtimestamp(start, datetime.timezone.utc).date()
             key = str(start)
-            if key in ledger and start < until - 14*DAY:
+            if key in ledger and "projects" in ledger[key] and start < until - 14*DAY:
                 continue
             try:
-                ledger[key] = read(api, kind, name, date)
+                totals = read(api, kind, name, date)
+                ledger[key] = totals
+                try:
+                    totals["projects"] = actions_projects.breakdown(api, f"{kind}/{name}", start, totals)
+                except actions_projects.ERRORS:
+                    gaps.append(f"{name} · Actions repository billing incomplete for {date}")
             except (OSError, Gap, ValueError, KeyError, TypeError, AttributeError):
                 gaps.append(f"{name} · Actions billing refresh incomplete")
                 break

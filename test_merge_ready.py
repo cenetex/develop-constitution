@@ -18,7 +18,7 @@ def pr(number, path):
 
 class MergeReady(unittest.TestCase):
     def setUp(self):
-        self.checks = dict(state="SUCCESS", contexts=dict(totalCount=1))
+        self.checks = dict(state="SUCCESS", contexts=dict(totalCount=1, nodes=[dict(conclusion="SUCCESS")]))
         self.ref = dict(target=dict(oid=BASE, statusCheckRollup=dict(state="SUCCESS")),
                         refUpdateRule=None, branchProtectionRule=None)
         self.commit = dict(oid=HEAD, statusCheckRollup=self.checks)
@@ -61,6 +61,16 @@ class MergeReady(unittest.TestCase):
     def test_missing_base_rollup(self):
         self.ref["target"]["statusCheckRollup"] = None
         self.assertIn("inspect base checks", self.run_check(set()))
+
+    def test_skipped_draft_checks_never_prove_readiness(self):
+        contexts = self.checks["contexts"]
+        for value in ("SKIPPED", "NEUTRAL", None):
+            contexts["nodes"] = [dict(conclusion=value)]
+            self.assertIn("no passing head checks", self.run_check(set()))
+        contexts["totalCount"] = 2
+        self.assertIn("incomplete head checks", self.run_check(set()))
+        contexts["nodes"] = [dict(conclusion="SKIPPED"), dict(state="SUCCESS")]
+        self.run_check(set(), 0)
 
     def test_failed_pending_and_unknown(self):
         for state in ("FAILURE", "PENDING", "ERROR", "UNKNOWN"):

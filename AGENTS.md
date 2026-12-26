@@ -29,6 +29,13 @@ fixed when comparing approaches.
   deterministic check and push. An unchanged remote means no check ran.
   Inspect its existing checks. Retry only failed jobs when safe. Preserve
   required checks, deployment verification and rollback.
+- Check the Actions triggers before the first push. If drafts run paid jobs,
+  group related edits and run focused checks before opening the PR. If a draft
+  defers checks, mark it ready once the batch is complete and confirm the real
+  jobs passed for that head. A skipped job provides no test evidence.
+- Keep one owner for each check on a revision. Reuse the same validation in
+  deployment when the inputs and trust boundary match. Keep live checks fresh.
+  Supersede only stale PR work. Let active deployments finish.
 - Verify the final revision through the user's actual path. Include old data,
   failure and recovery paths when affected. Separate implementation, PR, merge,
   deployment and live verification. Name gaps explicitly.
