@@ -359,6 +359,15 @@ def main():
     sub.add_argument("thread", nargs="?", default=os.getenv("CODEX_THREAD_ID"))
     sub.add_argument("--solo", action="store_true", help="exclude spawned agents")
     sub.set_defaults(func=measure)
+    sub = commands.add_parser("outcomes", help="refresh verified delivery and quality trends")
+    sub.add_argument("--root", type=Path, default=Path.home() / "develop")
+    sub.add_argument("--report-only", action="store_true", help="read existing local evidence")
+    def outcomes(options):
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import outcome_report
+        return outcome_report.run(options.root.resolve(), options.report_only)
+    sub.set_defaults(func=outcomes)
     args = parser.parse_args()
     return args.func(args)
 
