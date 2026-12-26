@@ -119,6 +119,8 @@ def update(state, samples, events, gaps, since, until):
             observed[event["project"], event["kind"], event["id"]] = event
     state.setdefault("scans", []).append(dict(since=since, until=until,
                                               coverage=state.get("coverage", {}),
+                                              live=state.get("live", []),
+                                              cloud=state.get("cloud", "unmeasured"),
                                               gaps=sorted(set(gaps))))
     state.update(usage=list(usage.values()), events=list(observed.values()),
                  gaps=sorted(set(gaps)), until=until)
@@ -149,9 +151,18 @@ def totals(usage, events):
                 per_hour=ratio(verified, hours))
 
 
+def matched(state):
+    original = set(state["scans"][0]["coverage"])
+    usage = [r for r in state["usage"] if not r["agent"].startswith(("external/", "github-agent-"))]
+    events = [e for e in state["events"] if e["project"] in original and not e.get("probe")]
+    scans = [dict(scan, live=[], cloud="excluded", coverage=original.intersection(scan["coverage"])) for scan in state["scans"]]
+    return report(dict(state, usage=usage, events=events, scans=scans))[0]
+
+
 def report(state):
     weeks, projects, agents = [], [], []
     seen = set()
+    first = {}
     judged = {(e["project"], e["environment"], e["sha"]) for e in state["events"]
               if e["kind"] in ("verified", "failed")}
     for start in range(state["anchor"], state["until"], WEEK):
@@ -161,6 +172,10 @@ def report(state):
         for e in sorted(state["events"], key=lambda r: r["time"]):
             if not start <= e["time"] < end:
                 continue
+            if e.get("probe") and e["kind"] in ("verified", "observed"):
+                identity = e["project"], e["environment"], e["sha"]
+                if first.setdefault(identity, e["kind"]) == "observed" and e["kind"] == "verified":
+                    continue
             if e["kind"] in ("verified", "failed", "deployed"):
                 key = e["project"], e["environment"], e["sha"], e["kind"]
                 if key in seen or (key[-1] == "deployed" and key[:3] in judged):
@@ -169,7 +184,11 @@ def report(state):
             events.append(e)
         coverage = {tuple(sorted(scan["coverage"])) for scan in state.get("scans", [])
                     if scan["since"] < end and scan["until"] > start}
+        scans = [s for s in state.get("scans", []) if start < s["until"] <= end]
+        live = {p for s in scans for p in s.get("live", [])}
+        cloud = sorted({s.get("cloud", "unmeasured") for s in scans})
         period = dict(start=date(start), end=date(end-1), complete=end == start + WEEK,
+                      live_projects=", ".join(sorted(live)), cloud_status=" | ".join(cloud),
                       eligible_projects=" | ".join(sorted(", ".join(g) for g in coverage)),
                       agent_sources=", ".join(sorted({r["agent"] for r in usage})),
                       followup_7d=state["until"] >= start + 2*WEEK)
@@ -203,6 +222,32 @@ def export(rows):
     return stream.getvalue()
 
 
+def installed(root, repos, stamp):
+    repo = "cenetex/develop-constitution"
+    if repo not in repos:
+        return [], []
+    project = repos[repo]
+    folder = root / project
+    command = Path.home() / ".local/bin/dev-work"
+    try:
+        if command.resolve() != (folder / "dev-work").resolve():
+            raise ValueError()
+        def run(*args):
+            return subprocess.check_output(args, cwd=folder, text=True, timeout=15,
+                                           stderr=subprocess.DEVNULL).strip()
+        sha = run("git", "rev-parse", "HEAD")
+        if run("git", "status", "--porcelain", "--", "dev-work", "outcome*"):
+            raise ValueError()
+        result = run(str(command), "inspect", "--offline", "dev-work")
+        if sha[:12] not in result or "Local worktrees:" not in result:
+            raise ValueError()
+        return [dict(project=project, surface="installed CLI", environment="local", kind="observed",
+                     time=stamp, sha=sha, id=f"install/{stamp}", probe=True,
+                     url=f"https://github.com/{repo}/commit/{sha}")], []
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return [], [f"{project} · cannot verify the locally installed command"]
+
+
 def run(root, report_only):
     folder = root / "output" / "delivery-metrics"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -217,7 +262,12 @@ def run(root, report_only):
         else:
             state = dict(anchor=now // DAY * DAY - WEEK)
         if not report_only:
+            import outcome_cloud
+            import outcome_games
+            import outcome_pages
+            import outcome_sites
             import outcome_usage
+            os.environ.setdefault("CC_PLAYWRIGHT_MODULE", str(folder / "runtime/node_modules/playwright"))
             import outcome_delivery
             import outcome_quality
             for name in ("github", "quality", "imports"):
@@ -228,8 +278,9 @@ def run(root, report_only):
             samples, warnings = outcome_usage.collect(root, since, now)
             ext, import_gaps = imports(folder / "imports", state["anchor"], now)
             events, delivery_gaps = outcome_delivery.collect(repos, since, now, folder / "github")
+            active = set()
             quality, quality_gaps = outcome_quality.collect(
-                repos, max(state["anchor"], since - WEEK), now, folder / "quality")
+                repos, max(state["anchor"], since - WEEK), now, folder / "quality", active)
             coverage = folder / "github" / "coverage.json"
             state["coverage"] = json.loads(coverage.read_text()) if coverage.exists() else {}
             state["repositories"] = sorted(repos.values())
@@ -238,17 +289,40 @@ def run(root, report_only):
                 state["cursor"] = now
             else:
                 gaps.append("Partial refresh. The next scan will retry this interval.")
-            update(state, samples + ext, events + quality,
-                   gaps + warnings + delivery_gaps + quality_gaps + import_gaps, since, now)
+            cloud, cloud_gaps = outcome_cloud.collect(root, repos, state["anchor"], now, folder / "cloud")
+            state["cloud"] = ("partial" if cloud else "unavailable") if cloud_gaps else (
+                "metered" if cloud else "no attempts seen")
+            gaps.extend(cloud_gaps)
+            local, notes = installed(root, repos, now)
+            events.extend(local)
+            gaps.extend(notes)
+            live = {row["project"] for row in local}
+            for adapter in (outcome_sites, outcome_games, outcome_pages):
+                try:
+                    rows, notes = adapter.collect(root, repos, since, int(time.time()) + 1,
+                                                  folder / adapter.__name__)
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    gaps.append(f"{adapter.__name__} could not complete live collection")
+                    continue
+                gaps.extend(notes)
+                for row in rows:
+                    row["probe"] = True
+                    events.append(row)
+                    live.add(row["project"])
+            state["live"] = sorted(live)
+            state["active"] = sorted(active)
+            update(state, samples + ext + cloud, events + quality,
+                   gaps + warnings + delivery_gaps + quality_gaps + import_gaps, since, int(time.time()) + 1)
             write(db, json.dumps(state, separators=(",", ":")))
         weeks, projects, agents = report(state)
-        for name, rows in (("weekly", weeks), ("projects", projects), ("agents", agents)):
+        for name, rows in (("matched", matched(state)), ("coverage", inventory(state)),
+                           ("weekly", weeks), ("projects", projects), ("agents", agents)):
             write(folder / (name + ".csv"), export(rows))
         write(folder / "index.html", page(state, weeks, projects, agents))
         print(folder / "index.html")
         print(export(weeks[-6:]).strip())
-        print(len(state["repositories"]), "repositories,", len(state["coverage"]),
-              "with recognized verification,", len(state["gaps"]), "coverage notes")
+        print(len(state["repositories"]), "repositories,", len(set(state["coverage"]) | set(state.get("live", []))),
+              "with verification sources,", len(state["gaps"]), "coverage notes")
         print(*state["gaps"][:10], sep="\n")
         if not state["usage"] or not state["events"]:
             raise ValueError("incomplete evidence, inspect coverage notes")
@@ -259,7 +333,8 @@ def comparison(weeks):
     if len(closed) < 2:
         return "<p>Baseline recorded. The first comparison needs a second full week.</p>"
     first, last = closed[0], closed[-1]
-    if first.get("eligible_projects") != last.get("eligible_projects"):
+    if (any(first.get(k) != last.get(k) for k in ("eligible_projects", "live_projects", "cloud_status"))
+            or any(flag in last.get("cloud_status", "") for flag in ("unavailable", "partial"))):
         return "<p>Verification coverage changed. Compare the same projects before drawing conclusions.</p>"
     def delta(key):
         if not first[key] or last[key] is None:
@@ -272,6 +347,24 @@ def comparison(weeks):
     quality = "Higher signals include " + ", ".join(elevated) if elevated else "Check coverage and reporting lag before interpreting quality"
     return (f'<p>Latest complete week against baseline · per million tokens {delta("per_million")} · '
             f'per active hour {delta("per_hour")}. {quality}.</p>')
+
+
+def inventory(state):
+    latest = {}
+    for e in sorted(state["events"], key=lambda e: e["time"]):
+        if e["kind"] not in ("verified", "failed", "observed"):
+            continue
+        key = e["project"], e.get("surface", "site" if e.get("probe") else "workflow"), e["environment"]
+        latest[key] = e
+    rows = []
+    for (project, surface, env), e in sorted(latest.items()):
+        status = "unchanged assets" if e.get("cached") else e["kind"]
+        rows.append(dict(project=project, surface=surface, environment=env, status=status,
+                         date=date(e["time"]), revision=e["sha"][:10]))
+    for project in sorted(set(state.get("active", [])) - {r["project"] for r in rows}):
+        rows.append(dict(project=project, surface="—", environment="—", status="no live evidence",
+                         date="—", revision="—"))
+    return rows
 
 
 def page(state, weeks, projects, agents):
@@ -305,6 +398,9 @@ def page(state, weeks, projects, agents):
     costs = dict(tokens="Tokens", cached="Cached", hours="Active hours")
     risk = dict(merged="Merged PRs", failed="Failed checks", verification_failure_pct="Failed %",
                 reverts="Reverts", revert_pct="Revert %", regressions="Regression issues", reopened="Reopened")
+    original = matched(state)
+    current = set(state["coverage"]) | set(state.get("live", []))
+    active = set(state.get("active", []))
     parts = ['''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Verified delivery</title>
@@ -321,9 +417,14 @@ td,td:first-child{display:flex;justify-content:space-between;gap:1em;text-align:
 td:before{content:attr(data-title);font-weight:500;color:#44584e}}
 </style><main><h1>Verified delivery</h1>''',
              f'<p>{len(state["repositories"])} GitHub repositories · {captured:%d %b %Y, %H:%M} UTC</p>',
+             f'<p>{len(active & current)} of {len(active)} recently active repositories have verification sources. '
+             f'GitHub Agent counters · {esc(state.get("cloud", "unmeasured"))}.</p>',
              '<p>Each week starts on the date shown. The first week is the baseline. Compare only closed weeks with similar project and agent coverage.</p>',
              table(rows, dict(period="Week starting", **rates)),
              comparison(weeks),
+             '<details><summary>Original verification scope · workspace local usage</summary>',
+             '<p>Keep the original workflow projects and all local agent costs fixed in scope. Exclude new site checks and remote counters.</p>',
+             table(original, dict(start="Week starting", **rates)), comparison(original), '</details>',
              '<p>One successful rollout with a passing user-facing check per project, environment and revision. Retries count once. A merge, a build or a health check alone earns no credit.</p>',
              '<h2>Quality signals</h2>', table(rows, dict(period="Week starting", **risk)),
              '<p>Failed checks are failed post-deployment verifications among observed passes and failures. A failed attempt and a later successful retry can both appear. Reverts are a share of merged PRs. Reopened issues may have other causes. Late reports can change the apparent trend.</p>',
@@ -338,7 +439,10 @@ td:before{content:attr(data-title);font-weight:500;color:#44584e}}
                                     regressions="Regression issues", **costs)),
                   table(sources, dict(agent="Agent", **costs)), "</details>"]
     parts += ["<h2>Coverage and evidence</h2>",
-              "<p>Only recognized deployment workflows count. Agent usage is grouped by working directory. Workspace-wide tasks may span projects. Remote agents need a usage export. A missing signal never proves defect-free delivery.</p>",
+              f'<p>GitHub Agent counters · {esc(state.get("cloud", "unmeasured"))}. Missing cloud data makes costs incomplete. Other remote agents need an export.</p>',
+              '<p>Latest evidence by surface. First observations and unchanged assets earn no delivery credit. Live snapshots can miss intermediate releases. Recent activity includes default branch commits within 30 days or pushes within 7 days.</p>',
+              table(inventory(state), dict(project="Project", surface="Surface", environment="Environment",
+                                           status="Last result", date="UTC", revision="Revision")),
               f'<p>Recognized workflows in {len(state["coverage"])} repositories · '
              + esc(", ".join(sorted(state["coverage"])) or "none") + "</p>",
              f'<details><summary>{len(state["gaps"])} collection notes</summary><ul>']
@@ -349,10 +453,11 @@ td:before{content:attr(data-title);font-weight:500;color:#44584e}}
         parts.append(f'<li>{date(scan["since"])} to {date(scan["until"])} · {esc(notes)}</li>')
     parts += ['</ul></details><details><summary>Source links</summary><ul>']
     for e in sorted(state["events"], key=lambda e: -e["time"]):
-        if e["kind"] in ("merged", "candidate") or not e["url"].startswith("https://github.com/"):
+        prefix = "https://" if e.get("probe") else "https://github.com/"
+        if e["kind"] in ("merged", "candidate") or not e["url"].startswith(prefix):
             continue
         label = " · ".join([date(e["time"]), e["project"], e["kind"], e.get("environment", ""),
                             e.get("sha", "")[:10]]).rstrip(" ·")
         parts.append(f'<li><a href="{esc(e["url"])}">{esc(label)}</a></li>')
-    parts += ['</ul></details><p><a href="weekly.csv">Weekly data</a> · <a href="projects.csv">Projects</a> · <a href="agents.csv">Agents</a></p></main></html>']
+    parts += ['</ul></details><p><a href="weekly.csv">Weekly data</a> · <a href="projects.csv">Projects</a> · <a href="agents.csv">Agents</a> · <a href="coverage.csv">Coverage</a> · <a href="matched.csv">Original scope</a></p></main></html>']
     return "".join(parts)

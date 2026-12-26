@@ -58,12 +58,21 @@ async function probe(browser, repo, {url, surface, tag}) {
     try {
         page.setDefaultTimeout(18000);
         page.on("pageerror", () => { errors = true; });
-        await page.route("**/*", route => route.request().method() === "GET" &&
-            new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-        page.on("response", response => {
-            const path = new URL(response.url()).pathname;
-            if (response.ok() && /\.(wasm|pck|m?js)$/.test(path)) {
-                assets.push(response.body().then(data => createHash("sha256").update(data).digest("hex")).catch(() => null));
+        await page.routeWebSocket("**/*", socket => socket.close());
+        await page.route("**/*", async route => {
+            const request = route.request();
+            const uri = new URL(request.url());
+            if (request.method() !== "GET" || uri.origin !== origin) return route.abort().catch(() => {});
+            if (!/\.(wasm|pck|m?js)$/.test(uri.pathname)) return route.continue().catch(() => {});
+            try {
+                const asset = await route.fetch({maxRedirects:0, timeout:25000});
+                if (!asset.ok()) return route.abort().catch(() => {});
+                const bytes = await asset.body();
+                assets.push(createHash("sha256").update(bytes).digest("hex"));
+                await route.fulfill({response:asset, body:bytes});
+            } catch {
+                errors = true;
+                await route.abort().catch(() => {});
             }
         });
         const response = await page.goto(url, {waitUntil:"domcontentloaded"});
@@ -71,14 +80,13 @@ async function probe(browser, repo, {url, surface, tag}) {
         loaded = true;
         const passed = await check(page, repo, surface);
         if (errors || !passed) return "fail";
-        const hashes = await Promise.all(assets);
-        if (hashes.includes(null)) return null;
+        const hashes = assets.sort();
         if (!hashes.length && !["downloads","benchmarks"].includes(surface)) return null;
-        return createHash("sha256").update(tag || hashes.sort().join("") || await response.body()).digest("hex");
+        return createHash("sha256").update(tag || hashes.join("") || await response.body()).digest("hex");
     } catch {
         return loaded ? "fail" : null;
     } finally {
-        await page.close();
+        await page.close().catch(() => {});
     }
 }
 

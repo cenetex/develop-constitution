@@ -97,5 +97,42 @@ class Outcomes(unittest.TestCase):
         self.assertIn("Higher signals", summary)
 
 
+class Coverage(unittest.TestCase):
+    def test_installed_command_must_match_current_revision(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(r.Path, "home", return_value=Path(tmp)):
+            command = Path(tmp) / ".local/bin/dev-work"
+            command.parent.mkdir(parents=True)
+            command.symlink_to(Path(tmp) / "tools/dev-work")
+            repos = {"cenetex/develop-constitution": "tools"}
+            for result, valid in [("main bbbbbbbbbbbb", False), ("main aaaaaaaaaaaa", True)]:
+                with patch.object(r.subprocess, "check_output",
+                                  side_effect=["a"*40, "", result + " Local worktrees: 2"]):
+                    rows, gaps = r.installed(Path(tmp), repos, 1)
+                    self.assertEqual(bool(rows), valid)
+                    self.assertEqual(bool(gaps), not valid)
+                    if valid:
+                        self.assertEqual(rows[0]["kind"], "observed")
+
+    def test_avoid_comparison_with_missing_or_different_sources(self):
+        row = dict(complete=True, live_projects="A", cloud_status="unavailable")
+        self.assertIn("coverage changed", r.comparison([row, row]))
+        row.update(cloud_status="metered")
+        self.assertIn("coverage changed", r.comparison([row, dict(row, live_projects="B")]))
+
+    def test_matched_cost_and_first_sighting(self):
+        state = dict(anchor=0, coverage={"example":["path"]}, live=["game"], active=["unseen"])
+        checks = [event(1, "verified"), dict(event(2, "observed"), project="game", probe=True),
+                  dict(event(3, "verified"), project="game", probe=True),
+                  dict(event(4, "verified", sha="b"), project="game", probe=True)]
+        samples = [sample(0, 3600), sample(1800, 5400, agent="github-agent-task")]
+        r.update(state, samples, checks, [], 0, r.WEEK)
+        all_work = r.report(state)[0][0]
+        original = r.matched(state)[0]
+        self.assertEqual((all_work["verified"], all_work["hours"], all_work["tokens"]), (2, 1.5, 2000))
+        self.assertEqual((original["verified"], original["hours"], original["tokens"]), (1, 1, 1000))
+        self.assertEqual(r.inventory(state)[-1]["status"], "no live evidence")
+        self.assertEqual(all_work["live_projects"], "game")
+
+
 if __name__ == "__main__":
     unittest.main()
