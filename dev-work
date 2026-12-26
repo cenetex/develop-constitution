@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Inspect one repository, isolate edits and share matching local checks."""
+import argparse
+import concurrent.futures
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+
+QUERY = """query($owner:String!, $name:String!){
+ repository(owner:$owner,name:$name){
+  defaultBranchRef{name target{oid ... on Commit{statusCheckRollup{state}}}}
+  pullRequests(first:50,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){
+   totalCount nodes{number headRefName headRefOid baseRefName
+    files(first:100){totalCount nodes{path}}}
+  }
+ }
+}"""
+
+
+def call(*args, cwd=None):
+    return subprocess.check_output(args, cwd=cwd, text=True).rstrip("\n")
+
+
+def git(*args, cwd=None):
+    return call("git", *args, cwd=cwd)
+
+
+def clean():
+    return not git("status", "--porcelain", "--untracked-files=normal")
+
+
+def common():
+    return Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+
+def github():
+    url = git("remote", "get-url", "origin")
+    match = re.fullmatch(r"(?:https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/)"
+                         r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:[.]git)?/?", url)
+    if not match:
+        raise ValueError("expected a github.com origin")
+    owner, name = match.groups()
+    raw = call("gh", "api", "--hostname", "github.com", "graphql", "-F", "owner=" + owner,
+               "-F", "name=" + name, "-f", "query=" + QUERY)
+    response = json.loads(raw)
+    if response.get("errors"):
+        raise ValueError("GitHub returned partial results")
+    return response["data"]["repository"]
+
+
+def paths_from_git(*args, cwd=None):
+    return set(git("--literal-pathspecs", *args, cwd=cwd).split("\0")) - {""}
+
+
+def edits(root, scope=()):
+    return (paths_from_git("diff", "--no-renames", "--name-only", "-z", "HEAD", "--", *scope,
+                           cwd=root) |
+            paths_from_git("ls-files", "-z", "--others", "--exclude-standard", "--", *scope,
+                           cwd=root))
+
+
+def overlaps(scope, files):
+    return sorted(f for f in files if any(
+        a == f or f.startswith(a + "/") or a.startswith(f + "/") for a in scope))
+
+
+def brief(values, limit=6):
+    items = list(values)
+    more = len(items) - limit
+    return " ".join(items[:limit]) + (f" (+{more})" if more > 0 else "")
+
+
+def check_routes(ref):
+    names = set(git("ls-tree", "--name-only", ref).splitlines())
+    manifests = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "Makefile", "Cargo.toml",
+                 "pyproject.toml", "package.json", "justfile", "go.mod")
+    print("Entry points:", brief([p for p in manifests if p in names]) or "none found")
+    workflows = git("ls-tree", "-r", "--name-only", ref, "--", ".github/workflows")
+    if workflows:
+        print("Workflows:", brief([Path(f).name for f in workflows.splitlines()], 12))
+    if "package.json" in names:
+        try:
+            scripts = json.loads(git("show", ref + ":package.json")).get("scripts", {})
+            checks = ["regen:check", "check:lines", "check:comments", "check:ui",
+                      "lint", "check", "test", "build"]
+            print("Scripts:", brief([p for p in checks if p in scripts], 8) or "inspect package.json")
+        except (ValueError, AttributeError):
+            print("Inspect package.json manually")
+
+
+def local_work(base, scope, created=None):
+    entries = git("worktree", "list", "--porcelain", "-z").split("\0\0")
+    active = []
+    for entry in entries:
+        data = dict(s.partition(" ")[::2] for s in entry.split("\0"))
+        root = Path(data.get("worktree", ""))
+        if data.get("worktree") and root.is_dir() and "prunable" not in data:
+            active.append((root, data))
+    print("Local worktrees:", len(active), "" if scope else "(supply paths for overlap checks)")
+    if not scope:
+        return
+
+    def scan(entry):
+        root, data = entry
+        if root == (created or Path.cwd()):
+            return
+        try:
+            branch = data.get("branch", "detached").removeprefix("refs/heads/")
+            pointer = root / ".git"
+            meta = Path(pointer.read_text().removeprefix("gitdir: ").strip()) if pointer.is_file() else pointer
+            marker = root / meta / "dev-work-scope"
+            planned = json.loads(marker.read_text()) if marker.exists() else []
+            status = paths_from_git("--no-optional-locks", "status", "--porcelain", "-z",
+                                    "--no-renames", "--", *scope, cwd=root)
+            touched = {line[3:] for line in status}
+            if data["HEAD"] != base:
+                touched.update(paths_from_git("diff", "--no-renames", "--name-only",
+                                              "-z", base + "..." + data["HEAD"], "--", *scope))
+            hits = overlaps(scope, touched | set(planned))
+            if hits:
+                return "Local overlap: " + branch + " " + str(root) + " " + brief(hits)
+        except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+            return "Unverified worktree: " + str(root)
+
+    with concurrent.futures.ThreadPoolExecutor(2) as workers:
+        for summary in workers.map(scan, active):
+            if summary:
+                print(summary)
+
+
+def inventory(args):
+    if git("rev-parse", "--show-prefix"):
+        raise ValueError("run from repository root")
+    scope = [str(Path(p).resolve().relative_to(Path.cwd())) for p in args.paths]
+    if any(p in (".", ".git") or p.startswith(".git/") for p in scope):
+        raise ValueError("supply specific repository paths")
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        future = None if args.offline else pool.submit(github)
+        head = git("rev-parse", "HEAD")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        dirty = edits(Path.cwd())
+        print(branch, head[:12], f"{len(dirty)} local changes", brief(sorted(dirty), 3))
+        if future:
+            repo = future.result()
+            default = repo["defaultBranchRef"]
+            target = default["target"]
+            name, base = default["name"], target["oid"]
+            state = (target["statusCheckRollup"] or {}).get("state", "unknown")
+            print("GitHub base:", name, base[:12], "checks:", state)
+            prs = repo["pullRequests"]
+            print("Open PRs:", prs["totalCount"])
+            for i, pr in enumerate(prs["nodes"]):
+                files = pr["files"]
+                hits = overlaps(scope, [f["path"] for f in files["nodes"]])
+                partial = len(files["nodes"]) < files["totalCount"]
+                if hits or partial or i < 8:
+                    print(f'#{pr["number"]}', pr["headRefName"], pr["headRefOid"][:10],
+                          "->", pr["baseRefName"], "overlap " + brief(hits) if hits else "",
+                          "(partial files)" if partial else "")
+            if prs["totalCount"] > len(prs["nodes"]):
+                print("Partial PR list. Inspect remaining PRs on GitHub.")
+            if subprocess.run(["git", "cat-file", "-e", base + "^{commit}"],
+                              stderr=subprocess.DEVNULL).returncode:
+                git("fetch", "--no-tags", "origin", "refs/heads/" + name)
+                git("cat-file", "-e", base + "^{commit}")
+        else:
+            base = git("rev-parse", "--verify", "refs/remotes/origin/HEAD")
+            print("Offline cached base:", base[:12], "PRs and remote checks unknown")
+    ahead, behind = git("rev-list", "--left-right", "--count", head + "..." + base).split()
+    print("Ahead", ahead, "behind", behind)
+    check_routes(base)
+    if not args.slug:
+        local_work(base, scope)
+        return
+    if not re.fullmatch("[a-z0-9][a-z0-9-]{0,70}", args.slug):
+        raise ValueError("slug must use lowercase letters, digits and hyphens")
+    main = Path(git("worktree", "list", "--porcelain", "-z").split("\0")[0][9:])
+    output = main.parent / ".worktrees" / main.name / args.slug
+    git("worktree", "add", "-b", "codex/" + args.slug, str(output), base)
+    marker = Path(git("rev-parse", "--absolute-git-dir", cwd=output)) / "dev-work-scope"
+    marker.write_text(json.dumps(scope))
+    print("Worktree:", output)
+    local_work(base, scope, output)
+
+
+@contextlib.contextmanager
+def running_check(path):
+    try:
+        owner = path.open()
+    except FileNotFoundError:
+        yield None
+        return
+    with owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield owner
+        else:
+            yield None
+
+
+def check(args):
+    if not args.command or os.getenv("SHARED_RUN"):
+        raise ValueError("run dev-work check PROFILE -- COMMAND outside shared-run")
+    cmd = ["shared-run", *args.command]
+    if not clean():
+        print("Local edits. Running independently.", flush=True)
+        return subprocess.call(cmd)
+    revision = git("rev-parse", "HEAD")
+    key = [revision, git("rev-parse", "--show-prefix"), args.profile, args.command,
+           {k: os.getenv(k) for k in ("PATH", "NODE_ENV", "RUSTFLAGS", "CI",
+                                      "FORWARDBOT_SKIP_TK_TESTS", "LANG", "TZ")}]
+    name = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    folder = common() / "dev-work-checks"
+    folder.mkdir(exist_ok=True, mode=0o700)
+    path = folder / name
+    with path.open("a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        previous = handle.read().strip()
+        if previous:
+            running = folder / previous
+            if re.fullmatch("[0-9a-f]{32}", previous):
+                with running_check(running) as owner:
+                    if owner:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
+                        print("Joining identical check", previous, flush=True)
+                        fcntl.flock(owner, fcntl.LOCK_SH)
+                        result = owner.read().strip()
+                        if result.isdigit() and git("rev-parse", "HEAD") == revision and clean():
+                            print("Shared check exit", result)
+                            return int(result)
+                        print("Inputs changed or check interrupted. Running independently.")
+                        return subprocess.call(cmd)
+        run = folder / uuid.uuid4().hex
+        with run.open("x+") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            handle.seek(0)
+            handle.truncate()
+            handle.write(run.name)
+            handle.flush()
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            try:
+                print("Running check", run.name, flush=True)
+                status = subprocess.call(cmd)
+                if git("rev-parse", "HEAD") == revision and clean():
+                    owner.write(str(status if status >= 0 else 128 - status))
+                    owner.flush()
+                elif status == 0:
+                    print("Inputs changed. Result invalid.")
+                    return 1
+                return status
+            finally:
+                run.unlink(missing_ok=True)
+
+
+def usage(path):
+    with path.open("rb") as stream:
+        end = stream.seek(0, 2)
+        carry = b""
+        while end:
+            start = max(0, end - 65536)
+            stream.seek(start)
+            lines = (stream.read(end - start) + carry).split(b"\n")
+            carry = lines.pop(0) if start else b""
+            for line in reversed(lines):
+                if b'"total_token_usage"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                    payload = event["payload"]
+                    if event["type"] == "event_msg" and payload["type"] == "token_count":
+                        return payload["info"]["total_token_usage"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+            end = start
+    return None
+
+
+def measure(args):
+    home = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser().resolve()
+    if not args.thread:
+        raise ValueError("provide a local Codex thread ID")
+    db = home / "state_5.sqlite"
+    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+        rows = conn.execute("SELECT id,source,rollout_path FROM threads "
+                            "WHERE id=? OR thread_source='subagent'", (args.thread,))
+        paths, children = {}, {}
+        for thread, source, path in rows:
+            paths[thread] = Path(path)
+            if source.startswith("{"):
+                spawn = json.loads(source).get("subagent")
+                if isinstance(spawn, dict) and "thread_spawn" in spawn:
+                    parent = spawn["thread_spawn"]["parent_thread_id"]
+                    children.setdefault(parent, []).append(thread)
+    if args.thread not in paths:
+        raise ValueError("thread unavailable")
+    ids = [args.thread]
+    if not args.solo:
+        for thread in ids:
+            ids.extend(c for c in children.get(thread, []) if c not in ids)
+    totals = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
+    missing = 0
+    for thread in ids:
+        path = paths[thread].resolve()
+        info = usage(path) if path.is_file() and home in path.parents else None
+        if not info:
+            missing += 1
+            continue
+        for field in totals:
+            totals[field] += info[field]
+    history = home / "thread_history_1.sqlite"
+    seconds = None
+    if history.exists():
+        with sqlite3.connect(history.as_uri() + "?mode=ro", uri=True) as conn:
+            seconds = conn.execute("SELECT sum(duration_ms)/1000.0 FROM thread_turns "
+                                   "WHERE thread_id=? AND status='completed'",
+                                   (args.thread,)).fetchone()[0]
+    print(json.dumps(dict(threads=len(ids), missing_usage=missing, **totals,
+                          uncached_input_tokens=totals["input_tokens"] - totals["cached_input_tokens"],
+                          completed_lead_turn_seconds=seconds, sampled_at=int(time.time()))))
+    return 1 if missing else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True)
+    for operation in ("inspect", "start"):
+        sub = commands.add_parser(operation, help="inspect remote and local activity" if operation ==
+                                  "inspect" else "inspect and create a fresh branch and worktree")
+        sub.set_defaults(func=inventory, slug=None, offline=False)
+        if operation == "start":
+            sub.add_argument("slug")
+        else:
+            sub.add_argument("--offline", action="store_true", help="use cached origin/HEAD only")
+        sub.add_argument("paths", nargs="*", help="files or folders to check for overlap")
+    sub = commands.add_parser("check", help="join identical deterministic checks in flight")
+    sub.add_argument("profile", help="matching toolchain, dependencies and environment ID")
+    sub.add_argument("command", nargs=argparse.REMAINDER)
+    sub.set_defaults(func=check)
+    sub = commands.add_parser("measure", help="local Codex token counters and completed lead time")
+    sub.add_argument("thread", nargs="?", default=os.getenv("CODEX_THREAD_ID"))
+    sub.add_argument("--solo", action="store_true", help="exclude spawned agents")
+    sub.set_defaults(func=measure)
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError, sqlite3.Error) as exc:
+        print("dev-work:", exc, file=sys.stderr)
+        sys.exit(1)

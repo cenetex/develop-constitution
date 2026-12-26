@@ -26,6 +26,24 @@ fixed when comparing approaches.
   failure and recovery paths when affected. Separate implementation, PR, merge,
   deployment and live verification. Name gaps explicitly.
 
+## Independent threads
+
+- Start from the current remote default branch in a separate worktree. Use
+  `dev-work inspect [paths...]` to see active PRs, local work and check entry
+  points. `dev-work start <slug> [paths...]` also creates a codex branch and
+  worktree. Run from the repo root. Without the tool, use Git and GitHub directly.
+- Let unrelated work ship independently. When paths overlap, compare the actual
+  edits. Split by component or agree on one owner for the shared change. Keep
+  unrelated fixes off long-running branches. Never reset a peer's checkout.
+- Assign one test owner per revision and scope. Check existing jobs first.
+  For clean, deterministic, read-only checks with identical dependencies and
+  environment, use `dev-work check <profile> -- <command>` to join identical
+  local checks in flight. Run builds that produce artifacts separately.
+- Before merge, refresh the base and check the exact PR head. Reconcile only
+  actual conflicts. Retest affected integrations after a base change. Merge with
+  a head guard and verify the deployed revision includes the change. A newer
+  deployment may include several threads. Never roll back another thread blindly.
+
 ## Delivery
 
 1. A user request authorizes the requested engineering work.
