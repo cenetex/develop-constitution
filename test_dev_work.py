@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -101,7 +102,7 @@ class Workspace(unittest.TestCase):
         self.assertIn("independently", self.invoke("check", "profile", "--", "true"))
 
     def test_usage_is_cumulative_per_thread(self):
-        with sqlite3.connect(self.temp / "state_5.sqlite") as db:
+        with closing(sqlite3.connect(self.temp / "state_5.sqlite")) as db, db:
             db.execute("create table threads(id,source,thread_source,rollout_path)")
             for name, parent in [("root", None), ("child", "root"), ("other", "unrelated")]:
                 path = self.temp / name

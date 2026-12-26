@@ -299,7 +299,7 @@ def measure(args):
     if not args.thread:
         raise ValueError("provide a local Codex thread ID")
     db = home / "state_5.sqlite"
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         rows = conn.execute("SELECT id,source,rollout_path FROM threads "
                             "WHERE id=? OR thread_source='subagent'", (args.thread,))
         paths, children = {}, {}
@@ -329,7 +329,7 @@ def measure(args):
     history = home / "thread_history_1.sqlite"
     seconds = None
     if history.exists():
-        with sqlite3.connect(history.as_uri() + "?mode=ro", uri=True) as conn:
+        with contextlib.closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as conn:
             seconds = conn.execute("SELECT sum(duration_ms)/1000.0 FROM thread_turns "
                                    "WHERE thread_id=? AND status='completed'",
                                    (args.thread,)).fetchone()[0]
@@ -359,6 +359,15 @@ def main():
     sub.add_argument("thread", nargs="?", default=os.getenv("CODEX_THREAD_ID"))
     sub.add_argument("--solo", action="store_true", help="exclude spawned agents")
     sub.set_defaults(func=measure)
+    sub = commands.add_parser("outcomes", help="refresh verified delivery and quality trends")
+    sub.add_argument("--root", type=Path, default=Path.home() / "develop")
+    sub.add_argument("--report-only", action="store_true", help="read existing local evidence")
+    def outcomes(options):
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import outcome_report
+        return outcome_report.run(options.root.resolve(), options.report_only)
+    sub.set_defaults(func=outcomes)
     args = parser.parse_args()
     return args.func(args)
 

@@ -26,6 +26,40 @@ its workers. Compare snapshots around equivalent work. Cached input is part
 of total input. Completed lead turn seconds exclude active turns and worker
 durations. Missing counters produce a nonzero exit. Nothing is uploaded.
 
+## Delivery trends
+
+Run `shared-run dev-work outcomes` from the trusted local installation.
+It scans GitHub origins under `~/develop` and reads local Codex, Claude,
+Antigravity and OpenCode usage. Use `--root PATH` for another workspace.
+`dev-work outcomes --report-only` rebuilds the report offline. Reports, CSV
+exports and normalized evidence stay under `output/delivery-metrics` outside
+the repositories. Keep that directory private. Compressed Codex logs need
+Python 3.14 or later or the zstd executable.
+
+The first seven complete UTC days before collection form the baseline.
+Compare complete weeks with stable coverage. The unit is a distinct revision
+verified in an environment. A release can include several PRs. Rates include
+all measured work, including investigations and failed attempts. Time is the
+union of recorded activity intervals and may include tool waits. Tokens are
+provider counters, not a common price. Reverts, failed live checks, reopened
+issues and regression labels are signals for investigation. Check again after
+seven days for late reports.
+
+The collector reads GitHub Actions steps in recognized deployment workflows.
+For new projects the shared contract is `verified-delivery.yml` named
+`Verified delivery`, with job `Deploy production` or `Deploy development`.
+Three steps must succeed in order. `Deploy revision` rolls out the run's SHA,
+`Verify deployed revision` checks that SHA on the target, then
+`Verify live user path` exercises the real application. Skip the rollout step
+on a no-op. Older retries created more than a day before the scan window may
+be missed. Coverage gaps are reported separately.
+
+For agents with no local log, put usage-only JSONL in the report directory's
+`imports/` folder. Each record needs a stable `id`, `agent`, project directory
+name as `project`, UTC epoch seconds `start` and `end`, and integer token
+counts `input`, `cached` and `output`. Include cached reads in input.
+Use unique agent and ID pairs. Never import already collected usage.
+
 ## Operating model
 
 This repository is the trust root for development under `~/develop`.
