@@ -19,6 +19,7 @@ class Workspace(unittest.TestCase):
         self.repo = self.temp / "example"
         self.repo.mkdir()
         self.env = {**os.environ, "PATH": f"{self.temp}:{os.environ['PATH']}",
+                    "SHARED_RUN_DIR": str(self.temp / "state"),
                     "CODEX_HOME": str(self.temp), "GIT_CONFIG_GLOBAL": os.devnull}
         for key in ("SHARED_RUN", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             self.env.pop(key, None)
