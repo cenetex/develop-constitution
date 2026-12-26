@@ -299,7 +299,7 @@ def measure(args):
     if not args.thread:
         raise ValueError("provide a local Codex thread ID")
     db = home / "state_5.sqlite"
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         rows = conn.execute("SELECT id,source,rollout_path FROM threads "
                             "WHERE id=? OR thread_source='subagent'", (args.thread,))
         paths, children = {}, {}
@@ -329,7 +329,7 @@ def measure(args):
     history = home / "thread_history_1.sqlite"
     seconds = None
     if history.exists():
-        with sqlite3.connect(history.as_uri() + "?mode=ro", uri=True) as conn:
+        with contextlib.closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as conn:
             seconds = conn.execute("SELECT sum(duration_ms)/1000.0 FROM thread_turns "
                                    "WHERE thread_id=? AND status='completed'",
                                    (args.thread,)).fetchone()[0]
