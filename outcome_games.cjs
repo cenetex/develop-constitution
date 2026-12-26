@@ -39,11 +39,16 @@ async function moth(page, responses) {
   const end = Date.now() + 20000;
   let frame;
   while (!frame && Date.now() < end) {
-    for (const f of page.frames()) {
+    if (host === "blazium" && await page.getByText("An unexpected error occurred.", { exact: true }).isVisible()) {
+      result.stage = "storefront error in read-only mode";
+      throw Error();
+    }
+    for (const f of page.context().pages().flatMap(p => p.frames())) {
       if (await f.locator("canvas#c").isVisible().catch(() => false)) frame = f;
     }
     if (!frame) await delay(150);
   }
+  if (!frame) throw Error();
   result.stage = "client integrity";
   const source = await responses.get(frame.url()).body();
   const digest = hash(source);
@@ -67,12 +72,13 @@ async function moth(page, responses) {
       deviceScaleFactor: 0.5, serviceWorkers: "block" });
     const responses = new Map();
     page.setDefaultTimeout(15000);
-    page.on("response", r => {
+    const context = page.context();
+    context.on("response", r => {
       if (r.ok() && (r.request().resourceType() === "document" ||
           r.url().includes("crownless-journey."))) responses.set(r.url(), r);
     });
-    await page.routeWebSocket("**/*", socket => socket.close());
-    await page.route("**/*", route => {
+    await context.routeWebSocket("**/*", socket => socket.close());
+    await context.route("**/*", route => {
       const r = route.request();
       return ["GET", "HEAD"].includes(r.method()) && r.resourceType() !== "media" &&
         !r.url().includes("/songs/") ? route.continue() : route.abort();
