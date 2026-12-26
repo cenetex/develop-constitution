@@ -54,7 +54,19 @@ Three steps must succeed in order. `Deploy revision` rolls out the run's SHA,
 on a no-op. Older retries created more than a day before the scan window may
 be missed. Coverage gaps are reported separately.
 
-For agents with no local log, put usage-only JSONL in the report directory's
+Live snapshots use Node and Playwright from the private report directory's
+`runtime/node_modules/playwright` or the absolute `CC_PLAYWRIGHT_MODULE` path.
+Install Chromium there with Playwright. First sightings and unchanged assets
+earn no delivery credit. Changes count when checked and intermediate releases
+can be missed. See `coverage.csv` for evidence and gaps. Use `matched.csv` to
+compare original workflow projects against workspace local agent costs.
+
+GitHub Agent task and review counters come from its private AWS artifact
+bucket using the current AWS session. Refresh before the 30-day retention
+window expires. Missing counters mean incomplete costs. The report retries
+unread records and never needs task logs.
+
+For other agents with no local log, put usage-only JSONL in the report directory's
 `imports/` folder. Each record needs a stable `id`, `agent`, project directory
 name as `project`, UTC epoch seconds `start` and `end`, and integer token
 counts `input`, `cached` and `output`. Include cached reads in input.

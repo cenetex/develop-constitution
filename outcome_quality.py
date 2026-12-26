@@ -31,7 +31,7 @@ def field(job, since):
     root = f'repository(owner:{owner},name:{name})'
     extra = ''
     if kind == "merges":
-        extra = 'defaultBranchRef{name}'
+        extra = 'pushedAt isArchived defaultBranchRef{name target{... on Commit{committedDate}}}'
         connection = f'pullRequests({page},states:MERGED,{order})'
         data = 'id url title baseRefName mergedAt updatedAt mergeCommit{messageBody}'
     else:
@@ -53,7 +53,7 @@ def field(job, since):
     return root + '{' + extra + ' ' + body + '}'
 
 
-def collect(repos, since, until, cache):
+def collect(repos, since, until, cache, active=None):
     """Use current default branches and issue labels. Never persist raw API responses."""
     start = datetime.fromtimestamp(since - 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     jobs = [(repo, kind, None, None, 1) for repo in sorted(repos) for kind in ("merges", "issues")]
@@ -99,6 +99,11 @@ def collect(repos, since, until, cache):
                 if alias in errors or None in errors:
                     warnings.add(f"{repo}: GitHub returned partial {kind} data")
                 root = reply["data"][alias]
+                if kind == "merges" and active is not None and not root.get("isArchived"):
+                    target = (root.get("defaultBranchRef") or {}).get("target") or {}
+                    if ((target.get("committedDate") and timestamp(target["committedDate"]) >= until-30*86400)
+                            or (root.get("pushedAt") and timestamp(root["pushedAt"]) >= until-7*86400)):
+                        active.add(repos[repo])
                 items = root["items"]
                 if issue:
                     details(kind, issue, items, page)
