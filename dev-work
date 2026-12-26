@@ -271,6 +271,8 @@ def main():
             sub.add_argument("--offline", action="store_true", help="use cached origin/HEAD only")
         sub.add_argument("paths", nargs="*", help="files or folders to check for overlap")
     sub = commands.add_parser("check", help="join identical deterministic checks in flight")
+    sub.add_argument("--guard-queue", action="store_true",
+                     help="require clean inputs before joining and recheck them before execution")
     sub.add_argument("--quick", action="store_true", help="short read-only check normally under 30 seconds")
     sub.add_argument("--reuse-seconds", type=int, default=0,
                      help="reuse successful deterministic checks for this many seconds (0 to 3600)")
