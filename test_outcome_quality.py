@@ -14,7 +14,7 @@ def items(*nodes, after=None):
 
 def pr(key, title="Fix a bug", branch="main", merged=START, message=""):
     return dict(id=key, url="https://example.org/" + key, baseRefName=branch, title=title,
-                updatedAt=END, mergedAt=merged, mergeCommit=dict(messageBody=message))
+                updatedAt=END, createdAt=OLD, mergedAt=merged, mergeCommit=dict(messageBody=message))
 
 
 def root(*nodes, after=None):
@@ -36,6 +36,7 @@ class Quality(unittest.TestCase):
         self.assertEqual(gaps, [])
         self.assertEqual({e["id"] for e in events}, {"merged:a", "merged:b", "merged:f",
                                                       "merged:g", "revert:b", "revert:f", "revert:g"})
+        self.assertEqual(next(e["merge_seconds"] for e in events if e["id"] == "merged:a"), 18*86400)
         self.assertNotIn("Fix a bug", str(events))
         self.assertIn('after:"next"', self.request.call_args[0][0])
 

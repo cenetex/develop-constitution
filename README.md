@@ -18,8 +18,22 @@ joins an identical check in flight through `shared-run`. Choose a profile that
 identifies the exact environment, dependency versions and any ignored inputs.
 Keep each checkout unchanged through the wait and the run. Use only for
 deterministic checks that need no local output artifacts. Only
-the owner streams logs. Joiners receive its exit status. No finished result is
-cached. Dirty trees run independently.
+the owner streams logs. Joiners receive its exit status. Dirty trees run
+independently. Both callers can opt into successful result reuse with
+`dev-work check --reuse-seconds 300 PROFILE -- COMMAND`. The shorter window
+wins, capped at one hour. Large ignored trees (over 1,024 entries) or ignored
+symlinks disable completed reuse. Never reuse mutable or live checks.
+
+Install the reviewed `shared-run` executable in `~/.local/bin` on the shared
+Mac. For read-only checks usually under 30 seconds, use `shared-run --quick`
+or add `--quick` before the check profile. One quick job may advance behind
+both active slots and one ordinary waiter. Legacy tickets keep their place.
+`dev-work flow --days 7` reads local numeric timings from
+`~/.cache/shared-run`. Weekly reports include timed PRs and workflow counts.
+
+`dev-work ready 123` reads remote status and uses local Git objects to check
+base drift. Fetch missing commits if prompted. Inspect shared paths and keep
+the printed head guard when merging. No merge or Actions run is triggered.
 
 `dev-work measure [thread-id]` reads local Codex counters for a thread and
 its workers. Compare snapshots around equivalent work. Cached input is part

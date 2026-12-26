@@ -3,8 +3,6 @@
 import argparse
 import concurrent.futures
 import contextlib
-import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +11,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import uuid
 
 QUERY = """query($owner:String!, $name:String!){
  repository(owner:$owner,name:$name){
@@ -32,15 +29,6 @@ def call(*args, cwd=None):
 
 def git(*args, cwd=None):
     return call("git", *args, cwd=cwd)
-
-
-def clean():
-    return not git("--no-optional-locks", "status", "--porcelain", "--untracked-files=normal",
-                   "--ignore-submodules=none")
-
-
-def common():
-    return Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
 
 
 def github(slug):
@@ -200,77 +188,6 @@ def inventory(args):
     local_work(base, scope, output)
 
 
-@contextlib.contextmanager
-def running_check(path):
-    try:
-        owner = path.open()
-    except FileNotFoundError:
-        yield None
-        return
-    with owner:
-        try:
-            fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield owner
-        else:
-            yield None
-
-
-def check(args):
-    if not args.command or args.command[0].startswith("-") or os.getenv("SHARED_RUN"):
-        raise ValueError("run dev-work check PROFILE -- COMMAND outside shared-run")
-    cmd = ["shared-run", *args.command]
-    if not clean():
-        print("Local edits. Running independently.", flush=True)
-        return subprocess.call(cmd)
-    revision = git("rev-parse", "HEAD")
-    key = [revision, git("rev-parse", "--show-prefix"), args.profile, args.command,
-           {k: os.getenv(k) for k in ("PATH", "NODE_ENV", "RUSTFLAGS", "CI",
-                                      "FORWARDBOT_SKIP_TK_TESTS", "LANG", "TZ")}]
-    name = hashlib.sha256(json.dumps(key).encode()).hexdigest()
-    folder = common() / "dev-work-checks"
-    folder.mkdir(exist_ok=True, mode=0o700)
-    path = folder / name
-    with path.open("a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        handle.seek(0)
-        previous = handle.read().strip()
-        if previous:
-            running = folder / previous
-            if re.fullmatch("[0-9a-f]{32}", previous):
-                with running_check(running) as owner:
-                    if owner:
-                        fcntl.flock(handle, fcntl.LOCK_UN)
-                        print("Joining identical check", previous, flush=True)
-                        fcntl.flock(owner, fcntl.LOCK_SH)
-                        result = owner.read().strip()
-                        if result.isdigit() and git("rev-parse", "HEAD") == revision and clean():
-                            print("Shared check exit", result)
-                            return int(result)
-                        print("Inputs changed or check interrupted. Running independently.")
-                        return subprocess.call(cmd)
-        run = folder / uuid.uuid4().hex
-        with run.open("x+") as owner:
-            fcntl.flock(owner, fcntl.LOCK_EX)
-            handle.seek(0)
-            handle.truncate()
-            handle.write(run.name)
-            handle.flush()
-            fcntl.flock(handle, fcntl.LOCK_UN)
-            try:
-                print("Running check", run.name, flush=True)
-                status = subprocess.call(cmd)
-                if git("rev-parse", "HEAD") == revision and clean():
-                    owner.write(str(status if status >= 0 else 128 - status))
-                    owner.flush()
-                elif status == 0:
-                    print("Inputs changed. Result invalid.")
-                    return 1
-                return status
-            finally:
-                run.unlink(missing_ok=True)
-
-
 def usage(path):
     with path.open("rb") as stream:
         end = stream.seek(0, 2)
@@ -340,6 +257,8 @@ def measure(args):
 
 
 def main():
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     for operation in ("inspect", "start"):
@@ -352,9 +271,31 @@ def main():
             sub.add_argument("--offline", action="store_true", help="use cached origin/HEAD only")
         sub.add_argument("paths", nargs="*", help="files or folders to check for overlap")
     sub = commands.add_parser("check", help="join identical deterministic checks in flight")
+    sub.add_argument("--quick", action="store_true", help="short read-only check normally under 30 seconds")
+    sub.add_argument("--reuse-seconds", type=int, default=0,
+                     help="reuse successful deterministic checks for this many seconds (0 to 3600)")
     sub.add_argument("profile", help="matching toolchain, dependencies and environment ID")
     sub.add_argument("command", nargs=argparse.REMAINDER)
+    def check(options):
+        from check_reuse import check as run_check
+        return run_check(options)
     sub.set_defaults(func=check)
+    sub = commands.add_parser("ready", help="check the current base, PR, conflicts and checks together")
+    sub.add_argument("pr", type=int)
+    def readiness(options):
+        from merge_ready import ready
+        from flow_metrics import timed
+        return timed(ready, options)
+    sub.set_defaults(func=readiness)
+    sub = commands.add_parser("flow", help="measure local queue, check reuse and PR lookup time")
+    sub.add_argument("--days", type=int, default=7)
+    def flow(options):
+        from flow_metrics import summary
+        end = int(time.time()) + 1
+        if not 1 <= options.days <= 365:
+            raise ValueError("choose 1 to 365 days")
+        print(json.dumps(summary(end - 86400 * options.days, end), indent=2))
+    sub.set_defaults(func=flow)
     sub = commands.add_parser("measure", help="local Codex token counters and completed lead time")
     sub.add_argument("thread", nargs="?", default=os.getenv("CODEX_THREAD_ID"))
     sub.add_argument("--solo", action="store_true", help="exclude spawned agents")
@@ -365,8 +306,6 @@ def main():
     def outcomes(options):
         if not options.report_only and not os.getenv("SHARED_RUN"):
             return subprocess.call(["shared-run", str(Path(__file__).resolve()), *sys.argv[1:]])
-        sys.dont_write_bytecode = True
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         import outcome_report
         return outcome_report.run(options.root.resolve(), options.report_only)
     sub.set_defaults(func=outcomes)

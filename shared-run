@@ -1,0 +1,205 @@
+#!/usr/bin/python3
+"""Run heavy local work in one two-slot queue shared by every project.
+
+  shared-run npm test          wait for a turn, then run
+  shared-run --quick CMD       read-only check normally under 30 seconds
+  shared-run --status          show what is running and waiting
+"""
+import fcntl
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+SLOTS = 2
+HOME = os.environ.get("SHARED_RUN_DIR") or os.path.expanduser("~/.cache/shared-run")
+
+
+def held(path):
+    try:
+        with open(path) as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def line():
+    live = []
+    for name in sorted(n for n in os.listdir(HOME) if n.endswith(".job")):
+        path = os.path.join(HOME, name)
+        if held(path):
+            live.append(name)
+        else:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+    return live
+
+
+def guard():
+    f = open(os.path.join(HOME, "guard"), "a")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def status():
+    with guard():
+        live = line()
+        for i, name in enumerate(live):
+            try:
+                with open(os.path.join(HOME, name)) as f:
+                    age = max(0, int(time.time() - os.fstat(f.fileno()).st_mtime))
+                    label = f.read().strip()
+            except FileNotFoundError:
+                continue
+            print(f"{'running' if i < SLOTS else 'waiting'}  {age // 60}m{age % 60:02d}s since joining  {label}")
+    if not live:
+        print("nothing running")
+
+
+def ticket_order(live, quick):
+    # Reserve both slots and one ordinary waiter. Never overtake a legacy or promoted ticket.
+    pos = SLOTS + 1
+    if quick and len(live) > pos and all(n.endswith(".fifo.job") for n in live):
+        left, right = (int(n[:20]) for n in live[pos - 1:pos + 1])
+        if left + 1 < right:
+            return (left + right) // 2, "quick"
+    last = int(live[-1][:20]) if live else 0
+    return max(time.time_ns(), last + 1), "fifo"
+
+
+def await_slot(name):
+    watcher = directory = None
+    try:
+        if hasattr(select, "kqueue"):
+            try:
+                directory = os.open(HOME, os.O_RDONLY)
+                watcher = select.kqueue()
+                change = select.kevent(directory, filter=select.KQ_FILTER_VNODE,
+                                       flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                       fflags=select.KQ_NOTE_WRITE)
+                watcher.control([change], 0, 0)
+            except OSError:
+                if watcher:
+                    watcher.close()
+                watcher = None
+        previous = None
+        while True:
+            with guard():
+                ahead = line().index(name)
+            if ahead < SLOTS:
+                return
+            if previous != ahead:
+                print(f"shared-run: waiting, {ahead - SLOTS + 1} to finish first", file=sys.stderr, flush=True)
+                previous = ahead
+            if watcher:
+                watcher.control(None, 1, 1.0)
+            else:
+                time.sleep(min(.4, .04 * ahead))
+    finally:
+        if watcher:
+            watcher.close()
+        if directory is not None:
+            os.close(directory)
+
+
+def record(joined, started, ahead, code, quick, promoted):
+    end = time.monotonic()
+    seconds = time.time()
+    run = end - started if started is not None else 0
+    row = dict(version=1, start=int(seconds - run), end=int(seconds),
+               wait_ms=round((end - joined - run) * 1000), run_ms=round(run * 1000),
+               ahead=ahead, exit=code, started=started is not None, quick=quick, promoted=promoted)
+    trace = os.getenv("SHARED_RUN_TRACE", "")
+    if re.fullmatch("[a-f0-9]{32}", trace):
+        row["trace"] = trace
+    try:
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        desc = os.open(os.path.join(HOME, "history.jsonl"), flags, 0o600)
+        try:
+            os.write(desc, (json.dumps(row, separators=(",", ":")) + "\n").encode())
+        finally:
+            os.close(desc)
+    except OSError:
+        print("shared-run: unable to record timing", file=sys.stderr)
+
+
+def main():
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    args = sys.argv[1:]
+    if args == ["--status"]:
+        return status()
+    quick = args[:1] == ["--quick"]
+    if quick:
+        args = args[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if args else 2
+    if os.environ.get("SHARED_RUN"):
+        os.execvp(args[0], args)
+
+    joined = time.monotonic()
+    with guard():
+        live = line()
+        number, kind = ticket_order(live, quick)
+        name = f"{number:020d}-{os.getpid()}.{kind}.job"
+        ahead = sum(n < name for n in live)
+        path = os.path.join(HOME, name)
+        ticket = open(path, "x", opener=lambda p, flags: os.open(p, flags, 0o600))
+        fcntl.flock(ticket, fcntl.LOCK_EX)
+        ticket.write(f"{os.getcwd()}: {' '.join(args)[:200]}\n")
+        ticket.flush()
+
+    child = started = pending = None
+    code = 1
+
+    def stop(sig, _):
+        nonlocal code, pending
+        if child is not None:
+            child.send_signal(sig)
+        elif started is not None:
+            pending = sig
+        else:
+            code = 128 + sig
+            sys.exit(code)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+
+    try:
+        if ahead >= SLOTS:
+            await_slot(name)
+            print(f"shared-run: starting after {time.monotonic() - joined:.2f}s", file=sys.stderr, flush=True)
+        started = time.monotonic()
+        try:
+            child = subprocess.Popen(args, env={**os.environ, "SHARED_RUN": name},
+                                     pass_fds=(ticket.fileno(),))
+        except OSError as e:
+            print(f"shared-run: {e}", file=sys.stderr)
+            code = 127
+            return code
+        if pending:
+            child.send_signal(pending)
+        rc = child.wait()
+        code = 128 - rc if rc < 0 else rc
+        return code
+    finally:
+        if child is None or child.poll() is not None:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        ticket.close()
+        record(joined, started, ahead, code, quick, kind == "quick")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

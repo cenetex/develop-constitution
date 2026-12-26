@@ -20,7 +20,9 @@ fixed when comparing approaches.
   by symbol and path first. Keep large logs local and return the failure,
   relevant lines and exit status. Expand when evidence is missing.
 - Run focused checks first. Open the draft early and group related fixes into
-  tested pushes. Use CI waits for independent checks. Reuse evidence only for
+  tested pushes. GitHub Actions costs money. Read existing checks first. Avoid
+  repeated pushes, duplicate dispatches and rerunning passing jobs. Retry only
+  failed jobs when safe. Preserve release and required checks. Reuse evidence only for
   matching inputs. Preserve required checks, failure signals and rollback.
 - Verify the final revision through the user's actual path. Include old data,
   failure and recovery paths when affected. Separate implementation, PR, merge,
@@ -38,8 +40,15 @@ fixed when comparing approaches.
 - Assign one test owner per revision and scope. Check existing jobs first.
   For clean, deterministic, read-only checks with identical dependencies and
   environment, use `dev-work check <profile> -- <command>` to join identical
-  local checks in flight. Run builds that produce artifacts separately.
-- Before merge, refresh the base and check the exact PR head. Reconcile only
+  local checks in flight. Add `--reuse-seconds 300` before the profile to reuse a
+  recent pass when the profile identifies the exact toolchain and external inputs.
+  Leave reuse off for builds, live checks and tests with mutable inputs.
+- On the shared Mac, use `shared-run --quick <command>` for read-only checks
+  normally under 30 seconds. Keep ordinary suites in the normal queue. Use
+  `dev-work flow` for measured waits and check reuse. If the tools are absent,
+  follow the repository's checks and inspect GitHub directly.
+- Before merge, use `dev-work ready <PR-number>` to read the head, base, checks
+  and competing edits together. Confirm the exact PR head. Reconcile only
   actual conflicts. Retest affected integrations after a base change. Merge with
   a head guard and verify the deployed revision includes the change. A newer
   deployment may include several threads. Never roll back another thread blindly.
