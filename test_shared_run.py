@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,8 @@ class SharedRun(unittest.TestCase):
         self.env = dict(os.environ, SHARED_RUN_DIR=tmp.name)
         self.env.pop("SHARED_RUN", None)
         self.env.pop("SHARED_RUN_TRACE", None)
+        self.env.pop("SHARED_RUN_ADMISSION_FD", None)
+        self.env.pop("SHARED_RUN_WAITING_MS", None)
 
     def blockers(self, count, suffix="fifo.job"):
         tickets = []
@@ -32,8 +35,8 @@ class SharedRun(unittest.TestCase):
             tickets.append(path)
         return tickets
 
-    def launch(self, *args, queued=False):
-        proc = subprocess.Popen([str(RUNNER), *args], env=self.env, text=True,
+    def launch(self, *args, queued=False, fds=(), runner=RUNNER):
+        proc = subprocess.Popen([str(runner), *args], env=self.env, text=True, pass_fds=fds,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.finish, proc)
         if queued:
@@ -131,3 +134,113 @@ class SharedRun(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=5), 128 + signal.SIGTERM)
         self.assertEqual(queued.wait(timeout=5), 0)
         self.assertEqual(sorted(r["exit"] for r in self.rows()), [0, 143])
+
+
+    def test_invalid_commands_rejected_before_full_queue(self):
+        self.blockers(2)
+        self.env["PATH"] = str(self.root)
+        bad = self.root / "not-executable"
+        bad.touch()
+        for command in ("no-such-command", bad.name, str(self.root)):
+            proc = self.launch("--quick", command)
+            self.assertEqual(proc.wait(timeout=3), 127)
+        self.assertEqual(len(list(self.root.glob("*.job"))), 2)
+        self.assertFalse((self.root / "guard").exists())
+        self.assertTrue(all(row["rejected"] == "command" and not row["started"]
+                            for row in self.rows()))
+
+    def test_wait_outside_both_slots_then_submit(self):
+        ready = self.root / "artifact"
+        waiter = self.launch("--wait-for", str(ready), "--wait-seconds", "5", "--", "true",
+                             queued=True)
+        time.sleep(.05)
+        self.assertIsNone(waiter.poll())
+        self.assertFalse((self.root / "guard").exists())
+        ready.touch()
+        self.assertEqual(waiter.wait(timeout=4), 0)
+        row, = self.rows()
+        self.assertTrue(row["started"])
+        self.assertGreater(row["waiting_ms"], 0)
+        self.assertEqual(row["ahead"], 0)
+
+    def test_timeout_never_enters_the_queue(self):
+        missing = self.root / "missing"
+        proc = self.launch("--wait-for", str(missing), "--wait-seconds", "1", "false")
+        self.assertEqual(proc.wait(timeout=3), 124)
+        self.assertFalse((self.root / "guard").exists())
+        row, = self.rows()
+        self.assertFalse(row["started"])
+        self.assertEqual(row["rejected"], "timeout")
+        self.assertGreaterEqual(row["waiting_ms"], 1000)
+
+    def test_explicit_check_delegates_before_ticket_without_shell(self):
+        runner = self.root / "shared-run"
+        runner.write_bytes(RUNNER.read_bytes())
+        runner.chmod(0o700)
+        tool = self.root / "dev-work"
+        tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 23\n')
+        tool.chmod(0o700)
+        self.blockers(2)
+        args = ["true", "--arg", "a b", "; echo unsafe"]
+        proc = self.launch("--quick", "--check", "profile", "--reuse-seconds", "12",
+                           "--", *args, runner=runner)
+        output, _ = proc.communicate(timeout=3)
+        self.assertEqual(proc.returncode, 23)
+        self.assertEqual(output.splitlines(),
+                         ["check", "--guard-queue", "--reuse-seconds", "12", "--quick",
+                          "profile", "--", *args])
+        self.assertFalse((self.root / "guard").exists())
+
+    def test_invalid_controls_do_not_admit_work(self):
+        for controls in (("--reuse-seconds", "60"), ("--wait-seconds", "1"),
+                         ("--check", "", "--reuse-seconds", "5"),
+                         ("--check", "profile", "--reuse-seconds", "3601")):
+            self.assertEqual(self.launch(*controls, "true").wait(timeout=3), 2)
+        self.env["SHARED_RUN"] = "nested"
+        self.assertEqual(self.launch("--check", "profile", "true").wait(timeout=3), 2)
+        self.assertEqual(self.launch("--wait-for", "file", "true").wait(timeout=3), 2)
+        self.assertFalse((self.root / "guard").exists())
+
+    def guarded(self, queued=False):
+        parent, worker = socket.socketpair()
+        self.addCleanup(parent.close)
+        parent.settimeout(5)
+        with worker:
+            self.env["SHARED_RUN_ADMISSION_FD"] = str(worker.fileno())
+            proc = self.launch("--admit-v1", "--quick", "--", "/bin/sh", "-c",
+                               'test -z "$SHARED_RUN_ADMISSION_FD" && echo ran',
+                               queued=queued, fds=(worker.fileno(),))
+        return parent, proc
+
+    def test_stale_inputs_do_not_start_child(self):
+        first, _ = self.blockers(2)
+        parent, proc = self.guarded(queued=True)
+        self.assertFalse(select.select([parent], [], [], .1)[0])
+        first.unlink()
+        self.assertEqual(parent.recv(32), b"ready\n")
+        parent.sendall(b"stale\n")
+        output, _ = proc.communicate(timeout=3)
+        self.assertEqual(proc.returncode, 75)
+        self.assertEqual(output, "")
+        row, = self.rows()
+        self.assertFalse(row["started"])
+        self.assertEqual(row["rejected"], "admission")
+
+    def test_approval_required_and_not_inherited(self):
+        parent, proc = self.guarded()
+        self.assertEqual(parent.recv(32), b"ready\n")
+        parent.sendall(b"go\n")
+        self.assertEqual(parent.recv(32), b"start\n")
+        output, _ = proc.communicate(timeout=3)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(output, "ran\n")
+        self.assertTrue(self.rows()[0]["started"])
+
+    def test_disconnect_and_missing_admission_fail_closed(self):
+        self.assertEqual(self.launch("--admit-v1", "true").wait(timeout=3), 75)
+        self.blockers(2)
+        parent, proc = self.guarded(queued=True)
+        parent.close()
+        self.assertEqual(proc.wait(timeout=4), 75)
+        self.assertEqual(len(list(self.root.glob("*.job"))), 2)
+        self.assertFalse(self.rows()[0]["started"])

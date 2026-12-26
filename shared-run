@@ -3,14 +3,19 @@
 
   shared-run npm test          wait for a turn, then run
   shared-run --quick CMD       read-only check normally under 30 seconds
+  shared-run --check PROFILE [--reuse-seconds N] -- CMD
+  shared-run --wait-for FILE [--wait-seconds N] -- CMD
   shared-run --status          show what is running and waiting
 """
+import argparse
 import fcntl
 import json
 import os
 import re
 import select
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -76,7 +81,7 @@ def ticket_order(live, quick):
     return max(time.time_ns(), last + 1), "fifo"
 
 
-def await_slot(name):
+def await_slot(name, peer):
     watcher = directory = None
     try:
         if hasattr(select, "kqueue"):
@@ -93,10 +98,12 @@ def await_slot(name):
                 watcher = None
         previous = None
         while True:
+            if peer and select.select([peer], [], [], 0)[0]:
+                return False
             with guard():
                 ahead = line().index(name)
             if ahead < SLOTS:
-                return
+                return True
             if previous != ahead:
                 print(f"shared-run: waiting, {ahead - SLOTS + 1} to finish first", file=sys.stderr, flush=True)
                 previous = ahead
@@ -111,13 +118,16 @@ def await_slot(name):
             os.close(directory)
 
 
-def record(joined, started, ahead, code, quick, promoted):
+def record(joined, started, ahead, code, quick, promoted, waiting_ms, rejected=None):
     end = time.monotonic()
     seconds = time.time()
     run = end - started if started is not None else 0
     row = dict(version=1, start=int(seconds - run), end=int(seconds),
                wait_ms=round((end - joined - run) * 1000), run_ms=round(run * 1000),
                ahead=ahead, exit=code, started=started is not None, quick=quick, promoted=promoted)
+    row["waiting_ms"] = waiting_ms
+    if rejected:
+        row["rejected"] = rejected
     trace = os.getenv("SHARED_RUN_TRACE", "")
     if re.fullmatch("[a-f0-9]{32}", trace):
         row["trace"] = trace
@@ -130,22 +140,104 @@ def record(joined, started, ahead, code, quick, promoted):
             os.close(desc)
     except OSError:
         print("shared-run: unable to record timing", file=sys.stderr)
+    return code
+
+
+def wait_for(path, seconds):
+    if os.path.isfile(path):
+        return True
+    print("shared-run: waiting for file before joining queue", file=sys.stderr, flush=True)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if os.path.isfile(path):
+            return True
+        time.sleep(min(.2, max(0, deadline - time.monotonic())))
+    return False
+
+
+def admitted(peer):
+    try:
+        peer.settimeout(30)
+        peer.sendall(b"ready\n")
+        for expected in b"go\n":
+            if peer.recv(1) != bytes([expected]):
+                return False
+        peer.sendall(b"start\n")
+        return True
+    except OSError:
+        return False
+    finally:
+        peer.close()
 
 
 def main():
     os.makedirs(HOME, mode=0o700, exist_ok=True)
-    args = sys.argv[1:]
-    if args == ["--status"]:
+    if sys.argv[1:] == ["--status"]:
         return status()
-    quick = args[:1] == ["--quick"]
-    if quick:
+    parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--check", metavar="PROFILE")
+    parser.add_argument("--reuse-seconds", type=int)
+    parser.add_argument("--wait-for", metavar="FILE")
+    parser.add_argument("--wait-seconds", type=int)
+    parser.add_argument("--admit-v1", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    opt = parser.parse_args()
+    args = opt.command
+    if args[:1] == ["--"]:
         args = args[1:]
-    if not args or args[0] in ("-h", "--help"):
-        print(__doc__.strip())
-        return 0 if args else 2
-    if os.environ.get("SHARED_RUN"):
+    if not args or not args[0] or opt.check == "" or opt.wait_for == "":
+        parser.error("expected a nonempty command, file or profile")
+    if opt.reuse_seconds is not None and (not opt.check or not 0 <= opt.reuse_seconds <= 3600):
+        parser.error("--reuse-seconds requires --check and a value from 0 to 3600")
+    if opt.wait_seconds is not None and (not opt.wait_for or not 1 <= opt.wait_seconds <= 3600):
+        parser.error("--wait-seconds requires --wait-for and a value from 1 to 3600")
+    nested = os.getenv("SHARED_RUN")
+    if nested and (opt.check or opt.wait_for):
+        parser.error("--wait-for and --check must run outside a shared slot")
+    delay = os.environ.pop("SHARED_RUN_WAITING_MS", "")
+    waiting_ms = int(delay) if re.fullmatch("[0-9]{1,9}", delay) else 0
+    fd = os.environ.pop("SHARED_RUN_ADMISSION_FD", None)
+    if opt.admit_v1 or fd is not None:
+        if not opt.admit_v1 or nested or opt.check or opt.wait_for or not fd:
+            return 75
+        try:
+            if int(fd) < 3:
+                return 75
+            peer = socket.socket(fileno=int(fd))
+        except (ValueError, OSError, OverflowError):
+            return 75
+        with peer:
+            return submit(args, opt.quick, waiting_ms, peer)
+    if nested:
         os.execvp(args[0], args)
+    if opt.wait_for:
+        begin = time.monotonic()
+        ready = wait_for(opt.wait_for, opt.wait_seconds or 120)
+        waiting_ms = round((time.monotonic() - begin) * 1000)
+        if not ready:
+            print("shared-run: timed out waiting for file", file=sys.stderr)
+            return record(time.monotonic(), None, 0, 124, opt.quick, False, waiting_ms, "timeout")
+    return submit(args, opt.quick, waiting_ms, check=opt.check, reuse=opt.reuse_seconds or 0)
 
+
+def submit(args, quick, waiting_ms, peer=None, check=None, reuse=0):
+    if not shutil.which(args[0]):
+        print(f"shared-run: missing or non-executable command: {args[0]}", file=sys.stderr)
+        return record(time.monotonic(), None, 0, 127, quick, False, waiting_ms, "command")
+    if check:
+        if waiting_ms:
+            os.environ["SHARED_RUN_WAITING_MS"] = str(waiting_ms)
+        tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "dev-work")
+        command = [tool, "check", "--guard-queue", "--reuse-seconds", str(reuse)]
+        if quick:
+            command.append("--quick")
+        try:
+            os.execv(tool, [*command, check, "--", *args])
+        except OSError as error:
+            print(f"shared-run: cannot launch dev-work: {error}", file=sys.stderr)
+            return 127
     joined = time.monotonic()
     with guard():
         live = line()
@@ -158,7 +250,7 @@ def main():
         ticket.write(f"{os.getcwd()}: {' '.join(args)[:200]}\n")
         ticket.flush()
 
-    child = started = pending = None
+    child = started = pending = rejected = None
     code = 1
 
     def stop(sig, _):
@@ -175,8 +267,11 @@ def main():
         signal.signal(sig, stop)
 
     try:
+        if (ahead >= SLOTS and not await_slot(name, peer)) or (peer and not admitted(peer)):
+            print("shared-run: queued check no longer valid", file=sys.stderr)
+            code, rejected = 75, "admission"
+            return code
         if ahead >= SLOTS:
-            await_slot(name)
             print(f"shared-run: starting after {time.monotonic() - joined:.2f}s", file=sys.stderr, flush=True)
         started = time.monotonic()
         try:
@@ -184,7 +279,7 @@ def main():
                                      pass_fds=(ticket.fileno(),))
         except OSError as e:
             print(f"shared-run: {e}", file=sys.stderr)
-            code = 127
+            code, started, rejected = 127, None, "command"
             return code
         if pending:
             child.send_signal(pending)
@@ -198,7 +293,7 @@ def main():
             except FileNotFoundError:
                 pass
         ticket.close()
-        record(joined, started, ahead, code, quick, kind == "quick")
+        record(joined, started, ahead, code, quick, kind == "quick", waiting_ms, rejected)
 
 
 if __name__ == "__main__":
