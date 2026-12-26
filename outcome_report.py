@@ -261,6 +261,7 @@ def run(root, report_only):
             raise ValueError("no collected evidence")
         else:
             state = dict(anchor=now // DAY * DAY - WEEK)
+        import actions_projects
         import actions_billing
         import flow_metrics
         if not report_only:
@@ -315,6 +316,8 @@ def run(root, report_only):
             state["active"] = sorted(active)
             gaps.extend(flow_metrics.actions(state, repos, now))
             gaps.extend(actions_billing.collect(state, folder, now))
+            state["origins"] = repos
+            gaps.extend(actions_projects.collect(state, repos, now))
             update(state, samples + ext + cloud, events + quality,
                    gaps + warnings + delivery_gaps + quality_gaps + import_gaps, since, int(time.time()) + 1)
             write(db, json.dumps(state, separators=(",", ":")))
@@ -326,7 +329,10 @@ def run(root, report_only):
             flow.append(dict(start=date(t), **metrics, actions_repos=len(counts),
                              actions_runs=sum(counts.values()) if counts else None))
             actions.extend(dict(start=date(t), project=p, runs=n) for p, n in sorted(counts.items()))
-        for name, rows in (("flow", flow), ("actions", actions), ("billing", list(actions_billing.weeks(state))), ("matched", matched(state)), ("coverage", inventory(state)),
+        for name, rows in (("flow", flow), ("actions", actions),
+                           ("actions-projects", list(actions_projects.report(state, state.get("origins", {})))),
+                           ("actions-runs", list(actions_projects.runs(state))),
+                           ("billing", list(actions_billing.weeks(state))), ("matched", matched(state)), ("coverage", inventory(state)),
                            ("weekly", weeks), ("projects", projects), ("agents", agents)):
             write(folder / (name + ".csv"), export(rows))
         write(folder / "index.html", page(state, weeks, projects, agents, flow))
@@ -448,6 +454,10 @@ td:before{content:attr(data-title);font-weight:500;color:#44584e}}
              '<p><a href="actions.csv">GitHub Actions runs by project</a> cover closed weeks. A run may have '
              'multiple jobs or attempts. <a href="billing.csv">Actions billing by account</a> covers all repositories '
              'on each configured account. Dollar fields require seven reported days.</p>',
+             '<p><a href="actions-projects.csv">Project charges and startup times</a> show reconciled weekly '
+             'charges where available. Timings sample <a href="actions-runs.csv">up to ten recent runs</a> per project, first attempts only. '
+             'Startup includes scheduling through the first runner start. Elapsed includes the last job. '
+             'Runs without a runner have no timing. Compare similar workflows.</p>',
              '<h2>Quality signals</h2>', table(rows, dict(period="Week starting", **risk)),
              '<p>Failed checks are failed post-deployment verifications among observed passes and failures. A failed attempt and a later successful retry can both appear. Reverts are a share of merged PRs. Reopened issues may have other causes. Late reports can change the apparent trend.</p>',
              '<h2>Work measured</h2>', table(rows, dict(period="Week starting", **costs)),

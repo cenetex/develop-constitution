@@ -19,7 +19,7 @@ class Charges(unittest.TestCase):
     def test_missing_days_do_not_become_free_usage(self):
         state = dict(anchor=0, until=b.DAY*7)
         with tempfile.TemporaryDirectory() as tmp, patch.object(b.GitHub, "get", side_effect=[
-                dict(usageItems=[ITEM])]*7+[b.Gap("access")]):
+                dict(usageItems=[ITEM]), dict(usageItems=[dict(ITEM, quantity=9, repositoryName="repo")])]*7+[b.Gap("access")]):
             (Path(tmp)/"billing-sources.json").write_text('{"organizations":["a"],"users":["b"]}')
             self.assertTrue(b.collect(state, Path(tmp), state["until"]))
             first, second = b.weeks(state)

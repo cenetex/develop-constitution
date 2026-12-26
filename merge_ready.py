@@ -15,7 +15,9 @@ QUERY = """query($owner:String!, $name:String!, $number:Int!){
     branchProtectionRule{requiresStatusChecks}
     target{oid ... on Commit{statusCheckRollup{state}}}
    }
-   commits(last:1){nodes{commit{oid statusCheckRollup{state contexts{totalCount}}}}}
+   commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){
+    totalCount nodes{... on CheckRun{conclusion} ... on StatusContext{state}}
+   }}}}}
    files(first:100){totalCount nodes{path changeType}}
   }
   pullRequests(first:50,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){
@@ -97,6 +99,13 @@ def assess(project, repo, number):
         reasons.append(unreported(pr["baseRef"], head, base))
     elif checks != "SUCCESS":
         reasons.append("verify head checks")
+    else:
+        contexts = rollup["contexts"]
+        results = contexts["nodes"]
+        if len(results) != contexts["totalCount"]:
+            reasons.append("incomplete head checks")
+        elif not any(row.get("conclusion", row.get("state")) == "SUCCESS" for row in results):
+            reasons.append("no passing head checks, verify the ready workflow ran")
     if base_checks != "SUCCESS":
         reasons.append("inspect base checks")
 
