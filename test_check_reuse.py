@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -54,6 +55,69 @@ exit "$code"
         self.assertNotIn(self.args.profile, text)
         self.assertNotIn(str(self.root), text)
         return json.loads(text.splitlines()[-1])
+
+    def guarded_runner(self):
+        self.args.guard_queue = True
+        self.args.quick = True
+        (self.root / "shared-run").write_text(f"""#!{sys.executable}
+import os, socket, sys, time
+from pathlib import Path
+assert sys.argv[1:] == ["--admit-v1", "--quick", "--", "true"]
+root = Path(os.environ["SHARED_RUN_DIR"])
+with (root / "requested").open("a") as log:
+    log.write("x")
+until = time.monotonic() + 8
+while (root / "hold").exists() and time.monotonic() < until:
+    time.sleep(.01)
+with socket.socket(fileno=int(os.environ.pop("SHARED_RUN_ADMISSION_FD"))) as conn:
+    conn.sendall(b"ready\\n")
+    decision = conn.recv(16)
+    if decision != b"go\\n":
+        sys.exit(75)
+    conn.sendall(b"start\\n")
+with (root / "runs").open("a") as log:
+    log.write("x")
+""")
+
+    def test_guarded_clean_run_and_reuse(self):
+        self.guarded_runner()
+        self.assertEqual(self.invoke()["action"], "executed")
+        os.environ["SHARED_RUN_WAITING_MS"] = "192"
+        self.assertEqual(self.invoke()["action"], "reused")
+        self.assertEqual((self.root / "runs").read_text(), "x")
+
+    def test_no_admission_handshake_never_passes(self):
+        self.args.guard_queue = True
+        (self.root / "shared-run").write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.invoke(75)["action"], "stale")
+        self.assertEqual(self.invoke(75)["action"], "stale")
+
+    def test_guard_rejects_dirty_before_queue(self):
+        self.guarded_runner()
+        Path(".gitignore").write_text("changed")
+        self.assertEqual(self.invoke(75)["action"], "stale")
+        self.assertFalse((self.root / "requested").exists())
+
+    def test_queued_input_change_rejects_owner_and_joiner(self):
+        self.guarded_runner()
+        hold = self.root / "hold"
+        hold.touch()
+        script = (f"import sys;sys.path.insert(0, {str(Path(checks.__file__).parent)!r});"
+                  "import check_reuse;from types import SimpleNamespace;"
+                  f"sys.exit(check_reuse.check(SimpleNamespace(**{vars(self.args)!r})))")
+        cmd = [sys.executable, "-B", "-c", script]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as owner:
+            self.assertIn("Running check", owner.stdout.readline())
+            with subprocess.Popen(cmd, cwd=self.other, stdout=subprocess.PIPE, text=True) as waiter:
+                self.assertIn("Joining identical check", waiter.stdout.readline())
+                Path(".gitignore").write_text("changed")
+                hold.unlink()
+                self.assertEqual(owner.wait(timeout=10), 75)
+                self.assertEqual(waiter.wait(timeout=10), 75)
+        self.assertEqual((self.root / "requested").read_text(), "x")
+        self.assertFalse((self.root / "runs").exists())
+        self.git("restore", "--", ".gitignore")
+        self.assertEqual(self.invoke()["action"], "executed")
 
     def test_cross_worktree_and_default_reruns(self):
         self.invoke()

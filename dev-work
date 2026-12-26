@@ -270,16 +270,25 @@ def main():
         else:
             sub.add_argument("--offline", action="store_true", help="use cached origin/HEAD only")
         sub.add_argument("paths", nargs="*", help="files or folders to check for overlap")
-    sub = commands.add_parser("check", help="join identical deterministic checks in flight")
-    sub.add_argument("--quick", action="store_true", help="short read-only check normally under 30 seconds")
-    sub.add_argument("--reuse-seconds", type=int, default=0,
-                     help="reuse successful deterministic checks for this many seconds (0 to 3600)")
-    sub.add_argument("profile", help="matching toolchain, dependencies and environment ID")
-    sub.add_argument("command", nargs=argparse.REMAINDER)
-    def check(options):
-        from check_reuse import check as run_check
-        return run_check(options)
-    sub.set_defaults(func=check)
+    for op in ("check", "push"):
+        help_text = ("run or join a deterministic local check" if op == "check" else
+                     "check and push the clean codex/ branch to origin once")
+        sub = commands.add_parser(op, help=help_text)
+        if op == "check":
+            sub.add_argument("--guard-queue", action="store_true",
+                             help="require clean inputs and recheck before execution")
+        sub.add_argument("--quick", action="store_true", help="read-only check normally under 30 seconds")
+        sub.add_argument("--reuse-seconds", type=int, default=0,
+                         help="reuse successful deterministic checks for this many seconds (0 to 3600)")
+        sub.add_argument("profile", help="matching toolchain, dependencies and environment ID")
+        sub.add_argument("command", nargs=argparse.REMAINDER)
+        def check(options):
+            if options.publish:
+                from checked_push import push
+                return push(options)
+            from check_reuse import check as run_check
+            return run_check(options)
+        sub.set_defaults(func=check, publish=op == "push")
     sub = commands.add_parser("ready", help="check the current base, PR, conflicts and checks together")
     sub.add_argument("pr", type=int)
     def readiness(options):

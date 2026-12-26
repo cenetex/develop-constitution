@@ -57,6 +57,7 @@ def summary(start, end, events=()):
     jobs = [r for r in tickets if r.get("started") is True]
     checks = list(rows("checks", "time", "elapsed_ms"))
     reads = list(rows("ready", "time", "elapsed_ms"))
+    pushes = list(rows("push", "time"))
     wait = sorted(r["wait_ms"] for r in jobs)
     service = [r["run_ms"] for r in jobs]
     avoided = [r for r in checks if r.get("action") in ("joined", "reused")]
@@ -72,6 +73,12 @@ def summary(start, end, events=()):
                 queue_p95_s=wait[math.ceil(len(wait)*.95)-1]/1000 if wait else None,
                 queue_s=sum(wait)/1000, run_s=sum(service)/1000, run_p50_s=med(service),
                 failures=sum(r.get("exit") != 0 for r in jobs), unstarted=len(tickets)-len(jobs),
+                rejected_early=sum(r.get("rejected") in ("command", "timeout") for r in tickets),
+                stale_tickets=sum(r.get("rejected") == "admission" for r in tickets),
+                stale_requests=sum(r.get("action") == "stale" for r in checks),
+                input_wait_s=sum(r["waiting_ms"] for r in tickets if number(r.get("waiting_ms")))/1000,
+                already_pushed=sum(r.get("result") == "unchanged" for r in pushes),
+                pushes_withheld=sum(r.get("result") in ("withheld", "changed", "diverged") for r in pushes),
                 quick=sum(r.get("quick") is True for r in jobs),
                 promoted=sum(r.get("promoted") is True for r in jobs),
                 check_requests=len(checks), joined=sum(r["action"] == "joined" for r in avoided),
