@@ -1,5 +1,33 @@
 # develop-constitution
 
+## Shared workspace
+
+[AGENTS.md](AGENTS.md) is the shared policy. Put this checkout on PATH for
+`dev-work` (Python 3.9+, Git and authenticated GitHub CLI). Local agents read
+the policy from the development root. In a cloud checkout, load this file from
+the trusted main branch during setup, then read the target project's own rules.
+Separate repositories do not inherit these instructions automatically.
+
+Run `dev-work inspect src` at the project root to see local and open PR overlap.
+`dev-work start small-fix src` starts a fresh branch under the adjacent
+`.worktrees` directory. Paths are advisory. Inspect incomplete PR lists and
+overlaps before editing. Use `inspect --offline` only for cached context.
+
+On the shared Mac, `dev-work check python313-lock42 -- python3 -m unittest`
+joins an identical check in flight through `shared-run`. Choose a profile that
+identifies the exact environment, dependency versions and any ignored inputs.
+Keep each checkout unchanged through the wait and the run. Use only for
+deterministic checks that need no local output artifacts. Only
+the owner streams logs. Joiners receive its exit status. No finished result is
+cached. Dirty trees run independently.
+
+`dev-work measure [thread-id]` reads local Codex counters for a thread and
+its workers. Compare snapshots around equivalent work. Cached input is part
+of total input. Completed lead turn seconds exclude active turns and worker
+durations. Missing counters produce a nonzero exit. Nothing is uploaded.
+
+## Operating model
+
 This repository is the trust root for development under `~/develop`.
 
 The workspace is a solo project operated by a human with AI developers. AI
