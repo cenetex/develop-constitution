@@ -97,7 +97,7 @@ def assess(project, repo, number):
         reasons.append(unreported(pr["baseRef"], head, base))
     elif checks != "SUCCESS":
         reasons.append("verify head checks")
-    if base_checks and base_checks != "SUCCESS":
+    if base_checks != "SUCCESS":
         reasons.append("inspect base checks")
 
     def complete(connection):

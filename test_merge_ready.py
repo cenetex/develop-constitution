@@ -58,6 +58,10 @@ class MergeReady(unittest.TestCase):
         self.ref["target"]["oid"] = HEAD
         self.assertIn("revision changed", self.run_check(set()))
 
+    def test_missing_base_rollup(self):
+        self.ref["target"]["statusCheckRollup"] = None
+        self.assertIn("inspect base checks", self.run_check(set()))
+
     def test_failed_pending_and_unknown(self):
         for state in ("FAILURE", "PENDING", "ERROR", "UNKNOWN"):
             self.checks["state"] = state

@@ -33,7 +33,7 @@ def field(job, since):
     if kind == "merges":
         extra = 'pushedAt isArchived defaultBranchRef{name target{... on Commit{committedDate}}}'
         connection = f'pullRequests({page},states:MERGED,{order})'
-        data = 'id url title baseRefName mergedAt updatedAt mergeCommit{messageBody}'
+        data = 'id url title baseRefName createdAt mergedAt updatedAt mergeCommit{messageBody}'
     else:
         info = 'pageInfo{hasNextPage endCursor}'
         size = page if issue else 'first:10'
@@ -59,11 +59,13 @@ def collect(repos, since, until, cache, active=None):
     jobs = [(repo, kind, None, None, 1) for repo in sorted(repos) for kind in ("merges", "issues")]
     events, warnings = {}, set()
 
-    def record(kind, key, url, date):
+    def record(kind, key, url, date, opened=None):
         when = timestamp(date)
         if since <= when < until:
             identity = kind + ":" + key
             events[identity] = dict(project=repos[repo], time=when, kind=kind, id=identity, url=url)
+            if opened and timestamp(opened) <= when:
+                events[identity]["merge_seconds"] = when - timestamp(opened)
 
     def more(part, issue, items, page):
         info = items["pageInfo"]
@@ -120,7 +122,7 @@ def collect(repos, since, until, cache, active=None):
                         if item["baseRefName"] != root["defaultBranchRef"]["name"]:
                             continue
                         data = item["id"], item["url"], item["mergedAt"]
-                        record("merged", *data)
+                        record("merged", *data, opened=item.get("createdAt"))
                         message = (item["mergeCommit"] or {}).get("messageBody", "")
                         if REVERT.match(item["title"]) or re.search(
                                 r"(?im)^This reverts commit [a-f0-9]{7,40}\b", message):
