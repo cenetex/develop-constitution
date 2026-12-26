@@ -87,6 +87,15 @@ class Workspace(unittest.TestCase):
         self.assertIn("Running check", self.invoke(*args, expected=7))
         self.assertEqual(log.read_text(), "xx")
 
+    def test_runner_options_are_not_checks(self):
+        for flag in ("--help", "--status"):
+            self.invoke("check", "profile", "--", flag, expected=1)
+
+    def test_existing_remote_branch(self):
+        self.stub("gh", """echo '{"data":{"repository":{"existing":{"name":"codex/busy"}}}}'""")
+        self.invoke("start", "busy", expected=1)
+        self.assertFalse((self.temp / ".worktrees").exists())
+
     def test_dirty_checks_and_changed_inputs(self):
         self.invoke("check", "profile", "--", "touch", "changed", expected=1)
         self.assertIn("independently", self.invoke("check", "profile", "--", "true"))

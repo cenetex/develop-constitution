@@ -35,26 +35,34 @@ def git(*args, cwd=None):
 
 
 def clean():
-    return not git("status", "--porcelain", "--untracked-files=normal")
+    return not git("--no-optional-locks", "status", "--porcelain", "--untracked-files=normal",
+                   "--ignore-submodules=none")
 
 
 def common():
     return Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
 
 
-def github():
+def github(slug):
     url = git("remote", "get-url", "origin")
     match = re.fullmatch(r"(?:https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/)"
                          r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:[.]git)?/?", url)
     if not match:
         raise ValueError("expected a github.com origin")
     owner, name = match.groups()
+    query = QUERY
+    if slug:
+        field = 'existing:ref(qualifiedName:"refs/heads/codex/' + slug + '"){name}'
+        query = query.replace("defaultBranchRef", field + " defaultBranchRef")
     raw = call("gh", "api", "--hostname", "github.com", "graphql", "-F", "owner=" + owner,
-               "-F", "name=" + name, "-f", "query=" + QUERY)
+               "-F", "name=" + name, "-f", "query=" + query)
     response = json.loads(raw)
     if response.get("errors"):
         raise ValueError("GitHub returned partial results")
-    return response["data"]["repository"]
+    repo = response["data"]["repository"]
+    if repo.get("existing"):
+        raise ValueError("remote branch exists. Resume the existing work or choose another slug")
+    return repo
 
 
 def paths_from_git(*args, cwd=None):
@@ -140,11 +148,13 @@ def local_work(base, scope, created=None):
 def inventory(args):
     if git("rev-parse", "--show-prefix"):
         raise ValueError("run from repository root")
+    if args.slug is not None and not re.fullmatch("[a-z0-9][a-z0-9-]{0,70}", args.slug):
+        raise ValueError("slug must use lowercase letters, digits and hyphens")
     scope = [str(Path(p).resolve().relative_to(Path.cwd())) for p in args.paths]
     if any(p in (".", ".git") or p.startswith(".git/") for p in scope):
         raise ValueError("supply specific repository paths")
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        future = None if args.offline else pool.submit(github)
+        future = None if args.offline else pool.submit(github, args.slug)
         head = git("rev-parse", "HEAD")
         branch = git("rev-parse", "--abbrev-ref", "HEAD")
         dirty = edits(Path.cwd())
@@ -181,8 +191,6 @@ def inventory(args):
     if not args.slug:
         local_work(base, scope)
         return
-    if not re.fullmatch("[a-z0-9][a-z0-9-]{0,70}", args.slug):
-        raise ValueError("slug must use lowercase letters, digits and hyphens")
     main = Path(git("worktree", "list", "--porcelain", "-z").split("\0")[0][9:])
     output = main.parent / ".worktrees" / main.name / args.slug
     git("worktree", "add", "-b", "codex/" + args.slug, str(output), base)
@@ -209,7 +217,7 @@ def running_check(path):
 
 
 def check(args):
-    if not args.command or os.getenv("SHARED_RUN"):
+    if not args.command or args.command[0].startswith("-") or os.getenv("SHARED_RUN"):
         raise ValueError("run dev-work check PROFILE -- COMMAND outside shared-run")
     cmd = ["shared-run", *args.command]
     if not clean():

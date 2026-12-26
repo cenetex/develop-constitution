@@ -16,7 +16,8 @@ overlaps before editing. Use `inspect --offline` only for cached context.
 On the shared Mac, `dev-work check python313-lock42 -- python3 -m unittest`
 joins an identical check in flight through `shared-run`. Choose a profile that
 identifies the exact environment, dependency versions and any ignored inputs.
-Use only for deterministic checks that need no local output artifacts. Only
+Keep each checkout unchanged through the wait and the run. Use only for
+deterministic checks that need no local output artifacts. Only
 the owner streams logs. Joiners receive its exit status. No finished result is
 cached. Dirty trees run independently.
 
