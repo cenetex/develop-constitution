@@ -24,7 +24,21 @@ independently. Both callers can opt into successful result reuse with
 wins, capped at one hour. Large ignored trees (over 1,024 entries) or ignored
 symlinks disable completed reuse. Never reuse mutable or live checks.
 
-Install the reviewed `shared-run` executable in `~/.local/bin` on the shared
+Use `shared-run --check PROFILE --reuse-seconds 300 -- COMMAND` for a
+deterministic check on a clean tree. It runs `dev-work check --guard-queue`
+and checks the same inputs again before execution. Exit 75 means no valid
+result. The guard rejects dirty work. A missing executable exits 127.
+For an atomic output from another task, use `shared-run --wait-for FILE
+--wait-seconds 120 -- COMMAND`. Waiting happens before taking a ticket.
+A timeout exits 124. The maximum is 3600 seconds.
+
+`dev-work push PROFILE -- COMMAND` explicitly pushes a checked codex branch
+to origin. It skips an unchanged remote, rejects diverged history and stale or
+failed inputs, and pushes the exact tested commit without force. Supply
+`--reuse-seconds` before the profile for a matching recent check. The push
+does not replace required CI or run a second copy of a workflow.
+
+Install `shared-run` alongside `dev-work` in `~/.local/bin` on the shared
 Mac. For read-only checks usually under 30 seconds, use `shared-run --quick`
 or add `--quick` before the check profile. One quick job may advance behind
 both active slots and one ordinary waiter. Legacy tickets keep their place.
@@ -41,6 +55,13 @@ of total input. Completed lead turn seconds exclude active turns and worker
 durations. Missing counters produce a nonzero exit. Nothing is uploaded.
 
 ## Delivery trends
+
+For Actions billing, put a private `billing-sources.json` under the report
+directory with `organizations` and `users` arrays of GitHub account names.
+`billing.csv` summarizes complete weeks of account-wide Actions usage,
+discounts and net charges. Missing days leave amounts blank. `flow.csv`
+separates rejected commands, stale checks, prerequisite waits, duplicate
+push requests and withheld pushes. These counts do not establish savings.
 
 Run `shared-run dev-work outcomes` from the trusted local installation.
 It scans GitHub origins under `~/develop` and reads local Codex, Claude,

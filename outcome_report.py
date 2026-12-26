@@ -261,6 +261,7 @@ def run(root, report_only):
             raise ValueError("no collected evidence")
         else:
             state = dict(anchor=now // DAY * DAY - WEEK)
+        import actions_billing
         import flow_metrics
         if not report_only:
             import outcome_cloud
@@ -313,6 +314,7 @@ def run(root, report_only):
             state["live"] = sorted(live)
             state["active"] = sorted(active)
             gaps.extend(flow_metrics.actions(state, repos, now))
+            gaps.extend(actions_billing.collect(state, folder, now))
             update(state, samples + ext + cloud, events + quality,
                    gaps + warnings + delivery_gaps + quality_gaps + import_gaps, since, int(time.time()) + 1)
             write(db, json.dumps(state, separators=(",", ":")))
@@ -324,7 +326,7 @@ def run(root, report_only):
             flow.append(dict(start=date(t), **metrics, actions_repos=len(counts),
                              actions_runs=sum(counts.values()) if counts else None))
             actions.extend(dict(start=date(t), project=p, runs=n) for p, n in sorted(counts.items()))
-        for name, rows in (("flow", flow), ("actions", actions), ("matched", matched(state)), ("coverage", inventory(state)),
+        for name, rows in (("flow", flow), ("actions", actions), ("billing", list(actions_billing.weeks(state))), ("matched", matched(state)), ("coverage", inventory(state)),
                            ("weekly", weeks), ("projects", projects), ("agents", agents)):
             write(folder / (name + ".csv"), export(rows))
         write(folder / "index.html", page(state, weeks, projects, agents, flow))
@@ -444,7 +446,8 @@ td:before{content:attr(data-title);font-weight:500;color:#44584e}}
              'PR time covers opening through merge, including development and review. '
              'A dash means no measured sample. <a href="flow.csv">Detailed timings</a></p>',
              '<p><a href="actions.csv">GitHub Actions runs by project</a> cover closed weeks. A run may have '
-             'multiple jobs or attempts. Use billing data to determine actual cost.</p>',
+             'multiple jobs or attempts. <a href="billing.csv">Actions billing by account</a> covers all repositories '
+             'on each configured account. Dollar fields require seven reported days.</p>',
              '<h2>Quality signals</h2>', table(rows, dict(period="Week starting", **risk)),
              '<p>Failed checks are failed post-deployment verifications among observed passes and failures. A failed attempt and a later successful retry can both appear. Reverts are a share of merged PRs. Reopened issues may have other causes. Late reports can change the apparent trend.</p>',
              '<h2>Work measured</h2>', table(rows, dict(period="Week starting", **costs)),
