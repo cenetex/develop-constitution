@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import time
 import uuid
@@ -84,7 +85,9 @@ def inputs(args, root):
         return None, False
     if any(not row.startswith(b"H ") for row in git("ls-files", "-v", "-z", "--", ":/").split(b"\0") if row):
         return None, False
-    env = {k: v for k, v in os.environ.items() if k not in ("PWD", "OLDPWD", "_", "SHLVL", "SHARED_RUN_TRACE")}
+    bookkeeping = {"PWD", "OLDPWD", "_", "SHLVL", "SHARED_RUN_TRACE",
+                   "SHARED_RUN_WAITING_MS", "SHARED_RUN_ADMISSION_FD"}
+    env = {k: v for k, v in os.environ.items() if k not in bookkeeping}
     try:
         deps = ignored(root)
         binary = stamp(Path(executable))
@@ -133,21 +136,58 @@ def join(lock, directory, token):
             return read(partner)
 
 
+def admitted(command, env, current):
+    client, peer = socket.socketpair()
+    with client, peer:
+        env["SHARED_RUN_ADMISSION_FD"] = str(peer.fileno())
+        with subprocess.Popen(command, env=env, pass_fds=(peer.fileno(),)) as runner:
+            peer.close()
+            accepted = False
+            try:
+                with client.makefile("rb") as incoming:
+                    if incoming.readline(16) == b"ready\n":
+                        if current():
+                            client.sendall(b"go\n")
+                            accepted = incoming.readline(16) == b"start\n"
+                        else:
+                            client.sendall(b"stale\n")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            except KeyboardInterrupt:
+                runner.terminate()
+                raise
+            finally:
+                client.close()
+            status = runner.wait()
+            return status if accepted else None
+
+
 def check(args):
     start = time.monotonic()
     if not args.command or args.command[0].startswith("-") or os.getenv("SHARED_RUN"):
         raise ValueError("run dev-work check PROFILE -- COMMAND outside shared-run")
     if not 0 <= args.reuse_seconds <= 3600:
         raise ValueError("reuse must be between 0 and 3600 seconds")
+    guarded = getattr(args, "guard_queue", False)
     command = ["shared-run"]
+    if guarded:
+        command.append("--admit-v1")
     if getattr(args, "quick", False):
         command.append("--quick")
+    if guarded:
+        command.append("--")
     command.extend(args.command)
     common, top = git("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel").splitlines()
     root = Path(os.fsdecode(top)).resolve()
     key, cacheable = inputs(args, root)
 
+    def stale():
+        print("Stale or unverified check. Rerun with current, clean inputs.", flush=True)
+        return record(start, "stale", 75)
+
     def independent():
+        if guarded:
+            return stale()
         print("Local edits or uncertain inputs. Running independently.", flush=True)
         return record(start, "executed", subprocess.call(command))
 
@@ -169,6 +209,8 @@ def check(args):
             return record(start, "reused", 0, previous.get("run_ms"))
         row = join(lock, directory, previous.get("running"))
         if row is not None:
+            if row.get("stale"):
+                return stale()
             if type(row.get("status")) is int and inputs(args, root)[0] == key:
                 print("Shared check exit", row["status"])
                 return record(start, "joined", row["status"], row.get("run_ms"))
@@ -181,7 +223,14 @@ def check(args):
             fcntl.flock(lock, fcntl.LOCK_UN)
             try:
                 print("Running check", run.name, flush=True)
-                status = subprocess.call(command, env=dict(os.environ, SHARED_RUN_TRACE=run.name))
+                env = dict(os.environ, SHARED_RUN_TRACE=run.name)
+                if guarded:
+                    status = admitted(command, env, lambda: inputs(args, root)[0] == key)
+                    if status is None:
+                        publish(owner, {"stale": True})
+                        return stale()
+                else:
+                    status = subprocess.call(command, env=env)
                 if status < 0:
                     status = 128 - status
                 if inputs(args, root)[0] != key:
